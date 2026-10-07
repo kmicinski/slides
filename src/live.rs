@@ -52,7 +52,7 @@ use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 use std::{fs, io};
 use tokio::sync::{broadcast, watch};
 
@@ -149,6 +149,14 @@ impl Doc {
         self.0.lock().unwrap().deck.clone()
     }
 
+    /// When `deck.md` was last written: the editor, a tool, or an accepted
+    /// proposal all end in `write_source`, so its mtime is the deck's last edit.
+    pub fn modified(&self) -> SystemTime {
+        fs::metadata(self.0.lock().unwrap().dir().join("deck.md"))
+            .and_then(|m| m.modified())
+            .unwrap_or(SystemTime::UNIX_EPOCH)
+    }
+
     pub fn proposed(&self) -> Option<Arc<Deck>> {
         self.0.lock().unwrap().proposed.clone()
     }
@@ -239,6 +247,13 @@ impl Doc {
             }
         });
     }
+}
+
+/// Decks most recently edited first; ties (and never-written decks) by name.
+pub fn by_recency<'a>(docs: impl Iterator<Item = (&'a String, &'a Doc)>) -> Vec<(&'a String, &'a Doc)> {
+    let mut v: Vec<_> = docs.map(|(n, d)| (d.modified(), n, d)).collect();
+    v.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(b.1)));
+    v.into_iter().map(|(_, n, d)| (n, d)).collect()
 }
 
 impl Inner {

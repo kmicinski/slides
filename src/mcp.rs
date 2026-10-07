@@ -529,7 +529,8 @@ async fn tools_call(app: &Shared, params: Value, thread: Option<(String, u32)>) 
         "list_decks" => {
             let docs = app.docs.lock().unwrap();
             Ok(json!(
-                docs.iter()
+                crate::live::by_recency(docs.iter())
+                    .into_iter()
                     .filter(|(name, _)| thread.as_ref().is_none_or(|(d, _)| d == *name))
                     .map(|(name, doc)| {
                         let d = doc.deck();

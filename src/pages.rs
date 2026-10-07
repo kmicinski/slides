@@ -36,7 +36,9 @@ pub async fn index(State(app): State<Shared>, headers: HeaderMap) -> Html<String
     let editing = who.is_some();
     // Anonymous visitors (password mode, not logged in) see every public
     // player; someone logged in sees the decks they may edit.
-    let rows: String = app.docs.lock().unwrap().iter().filter(|(name, _)| who.as_ref().is_none_or(|w| auth::may(&app, w, name))).map(|(name, doc)| {
+    // Most recently edited first, so the deck being worked on is at the top.
+    let docs = app.docs.lock().unwrap();
+    let rows: String = live::by_recency(docs.iter()).into_iter().filter(|(name, _)| who.as_ref().is_none_or(|w| auth::may(&app, w, name))).map(|(name, doc)| {
         let title = escape(doc.deck().title.as_deref().unwrap_or(name));
         let edit = if editing { format!(r#" <a class="edit" href="/edit/{name}">edit</a>"#) } else { String::new() };
         format!(r#"<li><a href="/deck/{name}/">{title}</a> <span class="name">{name}</span>{edit}</li>"#)

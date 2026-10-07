@@ -42,7 +42,7 @@
 use crate::deck::Diagnostic;
 use crate::review::{Action, BatchAction, Kind};
 use crate::theme::{self, Theme};
-use crate::{Shared, agent, auth, members, valid_name};
+use crate::{Shared, agent, auth, live, members, valid_name};
 use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode, header};
@@ -67,7 +67,8 @@ pub async fn decks(State(app): State<Shared>, headers: HeaderMap) -> Json<Vec<De
     let who = auth::who(&app, &headers);
     let docs = app.docs.lock().unwrap();
     Json(
-        docs.iter()
+        live::by_recency(docs.iter())
+            .into_iter()
             .filter(|(name, _)| who.as_ref().is_none_or(|w| auth::may(&app, w, name)))
             .map(|(name, doc)| DeckInfo {
                 name: name.clone(),
