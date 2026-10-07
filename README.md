@@ -298,6 +298,7 @@ other proxy has to meet.
 | `SLIDES_BIND` | `127.0.0.1:7100` | listen address |
 | `SLIDES_PASSWORD` | unset ⇒ read-only | the shared editing password |
 | `TRUST_PROXY_AUTH` | unset | `true` ⇒ a `Remote-User` header is the login (see below) |
+| `SLIDES_ADMINS` | unset ⇒ everyone | comma-separated `Remote-User` names who edit every deck; anyone else the proxy admits is a *member* (see below) |
 | `SLIDES_MCP_TOKEN` | unset ⇒ `/mcp` off | bearer token for the MCP endpoint |
 | `SLIDES_DEFAULT_THEME` | `default` | theme for decks that name none, and the new-deck form's preselection |
 | `SLIDES_AGENT_MODEL` / `SLIDES_AGENT_EFFORT` | `claude-opus-5` / `medium` | the ✦ Ask agent's defaults |
@@ -311,6 +312,17 @@ paths — `/deck/<name>/` and its assets, `/engine/*`, `/themes/*` — but
 including `/deck/<name>/live`, `…/ws` and `…/thumb`, and (b) strip any
 client-supplied `Remote-User` on the paths it lets through anonymously,
 `/mcp` included. Tools reach `/api` with whatever session the proxy accepts.
+
+If the proxy lets in more people than the deck authors, name the authors in
+`SLIDES_ADMINS=kris,kat`. Everyone else is a *member*: the deck list, editor,
+live view, proposals and ✦ Ask show them only the decks that list them in
+`decks/<name>/.members` (one login per line) — the decks they created, or
+were shared. They may create decks (each becomes theirs) and share theirs
+with another login via *share* in the editor header (`POST
+/api/decks/<name>/members {"user"}`; `GET` lists, `DELETE …/members/<user>`
+removes). Themes and schemas are shared by every deck, so only admins write
+them. Players stay public regardless — this scopes *editing*, not viewing.
+An ✦ Ask run is pinned to the deck it was started from, whoever asked.
 
 ## Developing
 

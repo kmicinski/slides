@@ -32,8 +32,11 @@ pub async fn static_file(Path(file): Path<String>) -> Response {
 }
 
 pub async fn index(State(app): State<Shared>, headers: HeaderMap) -> Html<String> {
-    let editing = auth::authorized(&app, &headers);
-    let rows: String = app.docs.lock().unwrap().iter().map(|(name, doc)| {
+    let who = auth::who(&app, &headers);
+    let editing = who.is_some();
+    // Anonymous visitors (password mode, not logged in) see every public
+    // player; someone logged in sees the decks they may edit.
+    let rows: String = app.docs.lock().unwrap().iter().filter(|(name, _)| who.as_ref().is_none_or(|w| auth::may(&app, w, name))).map(|(name, doc)| {
         let title = escape(doc.deck().title.as_deref().unwrap_or(name));
         let edit = if editing { format!(r#" <a class="edit" href="/edit/{name}">edit</a>"#) } else { String::new() };
         format!(r#"<li><a href="/deck/{name}/">{title}</a> <span class="name">{name}</span>{edit}</li>"#)
@@ -71,13 +74,17 @@ pub struct NewDeck {
 
 pub async fn create(
     State(app): State<Shared>,
+    headers: HeaderMap,
     Form(form): Form<NewDeck>,
 ) -> Result<Redirect, (StatusCode, String)> {
+    let who = auth::who(&app, &headers).ok_or((StatusCode::UNAUTHORIZED, "who are you?".into()))?;
     if app.doc(&form.name).is_none() {
         let starter = Theme::resolve(&app.root, Some(&form.theme)).and_then(|t| t.starter());
         let starter = starter.map_err(|e| (StatusCode::BAD_REQUEST, format!("{e:#}")))?;
-        app.create(&form.name, &starter)
+        app.create_for(&form.name, &starter, &who)
             .map_err(|e| (StatusCode::BAD_REQUEST, format!("{e:#}")))?;
+    } else if !auth::may(&app, &who, &form.name) {
+        return Err((StatusCode::CONFLICT, "that name is taken".into()));
     }
     Ok(Redirect::to(&format!("/edit/{}", form.name)))
 }
@@ -98,6 +105,7 @@ pub async fn editor(
 <header><a href="/">decks</a><strong>{name}</strong><span id="status"></span><span class="spacer"></span>
 <label class="toggle" title="When on, edits made by tools (MCP clients, the agent) are queued as proposals you accept or reject"><input type="checkbox" id="review-mode" checked> review tool edits</label>
 <button id="open-ask" class="ask">✦ Ask</button><button id="open-review">proposals <span id="pcount2" class="count" hidden></span></button>
+<button id="share" title="let another login edit this deck too">share</button>
 <a href="/deck/{name}/" target="_blank">player</a><a href="/deck/{name}/live" target="_blank">live view</a><a href="/deck/{name}/export.zip">export</a></header>
 <main>
 <div id="editor"></div><div id="divider"></div>

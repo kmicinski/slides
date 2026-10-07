@@ -25,7 +25,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::Mutex;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
 
 pub struct Agent {
@@ -341,8 +341,12 @@ async fn run(
             .effort
             .clone()
             .unwrap_or_else(|| app.agent.effort.clone());
+        // The message goes in over stdin, not as the positional prompt: a
+        // message that starts with "-" (a pasted bullet, say) would otherwise be
+        // parsed as a CLI flag and claude would exit with "unknown option"
+        // before doing anything. Stdin also sidesteps the argv length limit.
         let mut args: Vec<String> = vec![
-            "-p".into(), message.clone(),
+            "-p".into(),
             "--output-format".into(), "stream-json".into(), "--verbose".into(),
             // Partial events let the panel show "thinking…" / "writing <tool>…" while a turn runs.
             "--include-partial-messages".into(),
@@ -366,7 +370,7 @@ async fn run(
         let child = Command::new("claude")
             .args(&args)
             .current_dir(&home)
-            .stdin(Stdio::null())
+            .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true)
@@ -382,6 +386,15 @@ async fn run(
         };
         let stdout = child.stdout.take().unwrap();
         let mut stderr = child.stderr.take().unwrap();
+        if let Some(mut stdin) = child.stdin.take() {
+            // Write from a task so a message larger than the pipe buffer can't
+            // deadlock against our own stdout reader; dropping stdin sends EOF.
+            let body = message.clone();
+            tokio::spawn(async move {
+                let _ = stdin.write_all(body.as_bytes()).await;
+                let _ = stdin.shutdown().await;
+            });
+        }
         app.agent
             .running
             .lock()

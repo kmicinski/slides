@@ -24,12 +24,13 @@ mod auth;
 mod deck;
 mod live;
 mod mcp;
+mod members;
 mod pages;
 mod player;
 mod review;
 mod theme;
 
-use axum::routing::{get, post, put};
+use axum::routing::{delete, get, post, put};
 use axum::response::IntoResponse;
 use axum::{Router, middleware};
 use live::Doc;
@@ -43,6 +44,9 @@ pub struct App {
     pub root: PathBuf,
     pub password: Option<String>,
     pub trust_proxy: bool,
+    /// `SLIDES_ADMINS`: proxy users who edit everything. Empty = all of them;
+    /// otherwise the rest are members of the decks that list them (members.rs).
+    pub admins: Vec<String>,
     pub mcp_token: Option<String>,
     pub agent: agent::Agent,
     pub sessions: Mutex<HashSet<String>>,
@@ -62,6 +66,16 @@ impl App {
         anyhow::ensure!(!docs.contains_key(name), "deck {name} exists");
         let doc = Doc::create(&self.root, name, text)?;
         docs.insert(name.to_string(), doc.clone());
+        Ok(doc)
+    }
+
+    /// `create`, and — for a member rather than an admin — make the deck theirs,
+    /// since otherwise they could not see it.
+    pub fn create_for(&self, name: &str, text: &str, who: &auth::Who) -> anyhow::Result<Doc> {
+        let doc = self.create(name, text)?;
+        if !who.admin {
+            members::add(&self.root, name, &who.user)?;
+        }
         Ok(doc)
     }
 
@@ -107,6 +121,13 @@ async fn main() -> anyhow::Result<()> {
         root,
         password: env::var("SLIDES_PASSWORD").ok().filter(|p| !p.is_empty()),
         trust_proxy: env::var("TRUST_PROXY_AUTH").is_ok_and(|v| v == "true" || v == "1"),
+        admins: env::var("SLIDES_ADMINS")
+            .unwrap_or_default()
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .collect(),
         agent: agent::Agent::new(&bind, mcp_token.as_deref()),
         mcp_token,
         sessions: Default::default(),
@@ -144,6 +165,15 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/decks", get(api::decks))
         .route("/api/decks/{name}", get(api::get_deck).put(api::put_deck))
         // Review mode + the in-app agent (the editor's drawer; see review.rs, agent.rs)
+        // Who may edit the deck besides the admins (members.rs): the editor's share button.
+        .route(
+            "/api/decks/{name}/members",
+            get(api::members).post(api::add_member),
+        )
+        .route(
+            "/api/decks/{name}/members/{user}",
+            delete(api::remove_member),
+        )
         .route("/api/decks/{name}/state", get(api::get_state))
         .route("/api/decks/{name}/review", put(api::put_review))
         .route(

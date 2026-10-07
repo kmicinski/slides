@@ -517,11 +517,20 @@ async fn tools_call(app: &Shared, params: Value, thread: Option<(String, u32)>) 
         .and_then(|v| v.as_str())
         .ok_or("missing 'name'")?;
     let args = params.get("arguments").cloned().unwrap_or(json!({}));
+    // A run started from one deck's editor (the thread header) stays in that
+    // deck: whoever asked may not be allowed to see the others.
+    if let Some((scope, _)) = &thread
+        && let Some(d) = args.get("deck").and_then(|v| v.as_str())
+        && d != scope
+    {
+        return Err(format!("this run works on deck {scope:?} only; it cannot touch {d:?}"));
+    }
     match name {
         "list_decks" => {
             let docs = app.docs.lock().unwrap();
             Ok(json!(
                 docs.iter()
+                    .filter(|(name, _)| thread.as_ref().is_none_or(|(d, _)| d == *name))
                     .map(|(name, doc)| {
                         let d = doc.deck();
                         json!({

@@ -14,6 +14,15 @@ const statusEl = document.getElementById("status")!;
 const preview = document.getElementById("preview") as HTMLIFrameElement;
 const status = (s: string) => { statusEl.textContent = s; };
 
+// share: let another login (someone the proxy knows) edit this deck too.
+document.getElementById("share")?.addEventListener("click", async () => {
+  const deck = document.body.dataset.deck ?? "";
+  const user = window.prompt("Share this deck with someone who already logs in here. Their login name:")?.trim();
+  if (!user) return;
+  const r = await fetch(`/api/decks/${deck}/members`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ user }) });
+  status(r.ok ? `shared with ${user} — editors: ${((await r.json()) as string[]).join(", ")}` : `share failed: ${r.status} ${await r.text()}`);
+});
+
 // ---- player iframes -----------------------------------------------------------
 
 /**

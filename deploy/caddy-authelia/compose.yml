@@ -11,6 +11,9 @@ services:
         CLAUDE_CLI: ${CLAUDE_CLI:-0}
     environment:
       - TRUST_PROXY_AUTH=true
+      # Optional: the logins that edit every deck; any other Authelia user
+      # becomes a member who sees only their own and shared decks (README).
+      - SLIDES_ADMINS=${SLIDES_ADMINS:-}
       - SLIDES_MCP_TOKEN=${SLIDES_MCP_TOKEN:-}
       - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY:-}
       - SLIDES_AGENT_MODEL=${SLIDES_AGENT_MODEL:-claude-opus-5}

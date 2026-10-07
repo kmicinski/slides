@@ -29,15 +29,23 @@
 //! POST /api/decks/{name}/agent/thread/{id}/close   drop one thread (its proposals stay)
 //! ```
 //!
+//! Who may edit a deck (admins always; see members.rs and `SLIDES_ADMINS`):
+//!
+//! ```text
+//! GET    /api/decks/{name}/members            → [user]
+//! POST   /api/decks/{name}/members  ← {user}  → [user]   share with a login the proxy knows
+//! DELETE /api/decks/{name}/members/{user}     → [user]
+//! ```
+//!
 //! Authenticate with the session cookie or `Authorization: Bearer <SLIDES_PASSWORD>`.
 
 use crate::deck::Diagnostic;
 use crate::review::{Action, BatchAction, Kind};
 use crate::theme::{self, Theme};
-use crate::{Shared, agent, valid_name};
+use crate::{Shared, agent, auth, members, valid_name};
 use axum::Json;
 use axum::extract::{Path, State};
-use axum::http::{StatusCode, header};
+use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -55,10 +63,12 @@ pub struct DeckInfo {
     pub title: Option<String>,
 }
 
-pub async fn decks(State(app): State<Shared>) -> Json<Vec<DeckInfo>> {
+pub async fn decks(State(app): State<Shared>, headers: HeaderMap) -> Json<Vec<DeckInfo>> {
+    let who = auth::who(&app, &headers);
     let docs = app.docs.lock().unwrap();
     Json(
         docs.iter()
+            .filter(|(name, _)| who.as_ref().is_none_or(|w| auth::may(&app, w, name)))
             .map(|(name, doc)| DeckInfo {
                 name: name.clone(),
                 title: doc.deck().title.clone(),
@@ -87,6 +97,7 @@ pub struct PutResult {
 pub async fn put_deck(
     State(app): State<Shared>,
     Path(name): Path<String>,
+    headers: HeaderMap,
     text: String,
 ) -> ApiResult<Response> {
     let deck = match app.doc(&name) {
@@ -109,10 +120,13 @@ pub async fn put_deck(
                 .into_response());
         }
         Some(doc) => doc.replace(text, 0),
-        None => app
-            .create(&name, &text)
-            .map_err(bad(StatusCode::BAD_REQUEST))?
-            .deck(),
+        None => {
+            let who = auth::who(&app, &headers)
+                .ok_or((StatusCode::UNAUTHORIZED, "who are you?".into()))?;
+            app.create_for(&name, &text, &who)
+                .map_err(bad(StatusCode::BAD_REQUEST))?
+                .deck()
+        }
     };
     Ok(Json(PutResult {
         slides: deck.count(),
@@ -431,4 +445,43 @@ pub async fn put_schema(
         .and_then(|()| fs::write(md, files.example))
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+// ---- members: who may edit a deck besides the admins (members.rs) -----------
+
+#[derive(Deserialize)]
+pub struct Share {
+    user: String,
+}
+
+pub async fn members(State(app): State<Shared>, Path(name): Path<String>) -> ApiResult<Json<Vec<String>>> {
+    doc_of(&app, &name)?;
+    Ok(Json(members::list(&app.root, &name)))
+}
+
+/// Share the deck with someone the proxy already knows by that login name.
+/// Any editor of the deck may share it (the gate has already checked that).
+pub async fn add_member(
+    State(app): State<Shared>,
+    Path(name): Path<String>,
+    Json(body): Json<Share>,
+) -> ApiResult<Json<Vec<String>>> {
+    doc_of(&app, &name)?;
+    let user = body.user.trim();
+    if !members::valid_user(user) {
+        return Err((StatusCode::BAD_REQUEST, "name: letters, digits, . _ - @".into()));
+    }
+    let list = members::add(&app.root, &name, user)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(list))
+}
+
+pub async fn remove_member(
+    State(app): State<Shared>,
+    Path((name, user)): Path<(String, String)>,
+) -> ApiResult<Json<Vec<String>>> {
+    doc_of(&app, &name)?;
+    let list = members::remove(&app.root, &name, &user)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(list))
 }
