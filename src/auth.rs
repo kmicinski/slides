@@ -163,6 +163,7 @@ pub struct NextParam {
 fn page(next: &str, error: &str) -> Html<String> {
     Html(format!(
         r#"<!doctype html><html><head><meta charset="utf-8"><title>slides · login</title>
+<link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
 <link rel="stylesheet" href="/static/editor.css"></head>
 <body class="page"><form method="post" action="/login" class="login">
 <label>password <input type="password" name="password" autofocus></label>

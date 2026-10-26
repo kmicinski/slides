@@ -5,6 +5,7 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
     <title>{{TITLE}}</title>
+    <link rel="icon" href="/static/favicon.svg" type="image/svg+xml" />
     <link rel="stylesheet" href="../../engine/reveal/dist/reset.css" />
     <link rel="stylesheet" href="../../engine/reveal/dist/reveal.css" />
     <link rel="stylesheet" href="../../engine/katex/katex.min.css" />
@@ -30,6 +31,15 @@
     <script src="../../engine/reveal/plugin/notes/notes.js"></script>
     <script>
       Reveal.initialize(Object.assign({{OPTIONS}}, { plugins: [RevealHighlight, RevealNotes] }));
+    </script>
+    <script>
+      // Browsers name a saved PDF after the page title; print under the deck's short name.
+      (function () {
+        var full = document.title, short = {{SHORTNAME}};
+        addEventListener("beforeprint", function () { document.title = short; });
+        addEventListener("afterprint", function () { document.title = full; });
+        if (/print-pdf|view=print/.test(location.search)) document.title = short;
+      })();
     </script>
     {{LIVE}}
   </body>

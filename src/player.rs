@@ -86,6 +86,7 @@ pub fn html_with(
     };
     TEMPLATE
         .replace("{{TITLE}}", &escape(deck.title.as_deref().unwrap_or(name)))
+        .replace("{{SHORTNAME}}", &serde_json::Value::from(name).to_string())
         .replace("{{THEME_CSS}}", &css)
         .replace(
             "{{OPTIONS}}",

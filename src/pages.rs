@@ -19,6 +19,7 @@ pub async fn static_file(Path(file): Path<String>) -> Response {
         "protocol.js" => ("text/javascript", include_str!("../web/dist/protocol.js")),
         "review.js" => ("text/javascript", include_str!("../web/dist/review.js")),
         "editor.css" => ("text/css", include_str!("../web/editor.css")),
+        "favicon.svg" => ("image/svg+xml", include_str!("../web/favicon.svg")),
         _ => return StatusCode::NOT_FOUND.into_response(),
     };
     (
@@ -63,6 +64,7 @@ pub async fn index(State(app): State<Shared>, headers: HeaderMap) -> Html<String
     };
     Html(format!(
         r#"<!doctype html><html><head><meta charset="utf-8"><title>slides</title>
+<link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
 <link rel="stylesheet" href="/static/editor.css"></head>
 <body class="page"><h1>slides</h1><ul class="decks">{rows}</ul>{form}</body></html>"#
     ))
@@ -100,6 +102,7 @@ pub async fn editor(
     }
     Ok(Html(format!(
         r#"<!doctype html><html><head><meta charset="utf-8"><title>{name} · slides</title>
+<link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
 <link rel="stylesheet" href="/static/editor.css">
 <script src="https://cdnjs.cloudflare.com/ajax/libs/monaco-editor/0.45.0/min/vs/loader.min.js"></script>
 </head>
