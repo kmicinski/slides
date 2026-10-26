@@ -22,6 +22,7 @@ WORKDIR /build
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src
 COPY web/editor.css ./web/editor.css
+COPY web/favicon.svg ./web/favicon.svg
 COPY --from=web /web/dist ./web/dist
 RUN cargo build --release
 
