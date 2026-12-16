@@ -50,6 +50,13 @@ Then, in `themes/acme/`:
    hand to tools so they know your vocabulary. A schema with no `.md` still
    works, but tools will not know how to use it.
 
+7. **`*.js`** (optional) — scripts the player loads after
+   `Reveal.initialize()`, in sorted order, for behaviour a stylesheet cannot
+   give: a key binding, a button on every code block. They run in the player
+   and the editor's preview, not in review thumbnails, and travel with
+   `export.zip` like the rest of the theme. Keep them small and dependency
+   free; `cis400/peel.js` is the example.
+
 Restart the server (or, in Docker, nothing — `themes/` is bind-mounted and
 read on demand) and the theme appears in the new-deck form. A deck opts in
 with `<!-- theme: acme -->` at the top; a deck that names none gets the
@@ -61,5 +68,14 @@ write schemas over the API or MCP (`put_schema`): CSS plus example in, file
 pair out.
 
 `cis400` is a complete branded example of all of this — Syracuse orange and
-navy, extra schemas (`stat`, `source`, `playground`, `trace`), course-specific
-starter — built the same way.
+navy, extra schemas (`stat`, `source`, `playground`, `trace`, `peel`),
+course-specific starter — built the same way.
+
+Its `peel.js` ties the decks to [Peel](https://github.com/kmicinski/peel),
+the course's live editor. For the signed-in author, every code block of a
+language Peel runs gets a 🍊 button that opens that block in Peel, and `E`
+peels off the slide on screen (all its code, in order). One Peel window is
+reused: each next snippet is sent to it. A slide headed `Peel #3` is problem
+3: its first paragraph is what the class is told, and the lines marked in its
+code (```` ```python [4-5] ````) are the ones that are theirs to write. Where
+Peel is served is the constant at the top of the script.

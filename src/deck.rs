@@ -13,7 +13,9 @@
 //! * `$...$` / `$$...$$` is LaTeX, rendered here by KaTeX (never inside code) — also
 //!   inside raw HTML blocks such as callouts, where the markdown parser sees no markdown;
 //! * fenced code becomes `<pre><code class="LANG">`, the markup reveal's highlight plugin expects
-//!   (a bare language name, no class at all when untagged so highlight.js auto-detects).
+//!   (a bare language name, no class at all when untagged so highlight.js auto-detects);
+//!   lines named after the language, as in reveal (```` ```python [4-5] ````), become its
+//!   `data-line-numbers`, which numbers the block and marks those lines.
 //!
 //! Unlike reveal's plugin, separators inside fenced code are not honoured.
 //! Rendering a whole deck costs a few milliseconds, so it is simply redone on
@@ -139,13 +141,20 @@ impl Renderer {
                 Event::DisplayMath(tex) => Event::Html(self.math(&tex, true, line_of(range.start), &hoisted, diags).into()),
                 Event::Start(Tag::CodeBlock(kind)) => {
                     in_code = true;
-                    let lang = match &kind {
-                        CodeBlockKind::Fenced(info) => info.split_whitespace().next().unwrap_or(""),
+                    let info = match &kind {
+                        CodeBlockKind::Fenced(info) => info.trim(),
                         CodeBlockKind::Indented => "",
+                    };
+                    let (lang, rest) = info.split_once(char::is_whitespace).unwrap_or((info, ""));
+                    // ```python [4-5]: reveal's own way to mark lines of a block
+                    let marked = rest.trim().strip_prefix('[').and_then(|rest| rest.strip_suffix(']'));
+                    let lines = match marked.filter(|lines| lines.chars().all(|c| c.is_ascii_digit() || "-,| ".contains(c))) {
+                        Some(lines) => format!(" data-line-numbers=\"{lines}\""),
+                        None => String::new(),
                     };
                     Event::Html(match lang {
                         "" => format!("<pre data-line=\"{}\"><code>", line()).into(),
-                        lang => format!("<pre data-line=\"{}\"><code class=\"{}\">", line(), escape(lang)).into(),
+                        lang => format!("<pre data-line=\"{}\"><code class=\"{}\"{lines}>", line(), escape(lang)).into(),
                     })
                 }
                 // Block starts carry their source line so the editor can jump to
@@ -809,6 +818,9 @@ mod tests {
         assert_eq!(s.attrs, "class=\"big\"");
         assert!(s.html.contains("<h1 data-line=\"4\">Hi</h1>"));
         assert!(s.notes.contains("<em>this</em>"));
+        let marked = r.render("```python [2-3]\nx\n```\n\n```python oops\ny\n```\n").columns[0][0].html.clone();
+        assert!(marked.contains("<code class=\"python\" data-line-numbers=\"2-3\">x\n"), "{marked}");
+        assert!(marked.contains("<code class=\"python\">y\n"), "{marked}");
         let code = &deck.columns[1][0].html;
         assert!(
             code.contains("<pre data-line=\"10\"><code class=\"python\">x = 1\n</code></pre>"),

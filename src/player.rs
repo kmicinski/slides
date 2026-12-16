@@ -45,7 +45,8 @@ pub fn thumb(slide: &Slide, name: &str, theme: &Theme) -> String {
     }
     extra.insert("slideNumber".into(), false.into());
     extra.insert("transition".into(), "none".into());
-    html_with(&deck, name, theme, false, &extra)
+    // a still runs nothing of the theme's
+    html_with(&deck, name, theme, false, &extra).replace("<script data-theme ", "<script type=\"text/plain\" ")
 }
 
 /// `extra` overrides the theme's reveal options.
@@ -94,6 +95,15 @@ pub fn html_with(
         .replace("{{TITLE}}", &escape(deck.title.as_deref().unwrap_or(name)))
         .replace("{{SHORTNAME}}", &serde_json::Value::from(name).to_string())
         .replace("{{THEME_CSS}}", &css)
+        .replace(
+            "{{THEME_JS}}",
+            &theme
+                .js
+                .iter()
+                .map(|f| format!("<script data-theme src=\"../../themes/{}/{f}\"></script>", theme.name))
+                .collect::<Vec<_>>()
+                .join("\n    "),
+        )
         .replace(
             "{{OPTIONS}}",
             &serde_json::Value::Object(options).to_string(),

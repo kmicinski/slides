@@ -5,6 +5,8 @@
 //! themes/<name>/
 //!   theme.toml        [reveal] table, passed to Reveal.initialize() as-is
 //!   *.css             linked in sorted order (base.css, highlight.css, ...)
+//!   *.js              scripts the player runs once the deck has started, in
+//!                     sorted order (`Reveal` is ready; not in thumbnails)
 //!   fonts/            referenced from the CSS by relative URL
 //!   starter.md        what a new deck starts from
 //!   schemas/<s>.css   one slide schema: the styles ...
@@ -34,6 +36,8 @@ pub struct Theme {
     pub reveal: serde_json::Value,
     /// Stylesheets relative to `dir`, in link order.
     pub css: Vec<String>,
+    /// Scripts relative to `dir`, in load order.
+    pub js: Vec<String>,
     pub schemas: Vec<Schema>,
 }
 
@@ -54,6 +58,7 @@ impl Theme {
                 .unwrap_or(toml::Value::Table(Default::default())),
         )?;
         let mut css = files(dir, "css")?;
+        let js = files(dir, "js")?;
         let schemas_dir = dir.join("schemas");
         let mut schemas = Vec::new();
         for file in files(&schemas_dir, "css")? {
@@ -68,6 +73,7 @@ impl Theme {
             dir: dir.to_path_buf(),
             reveal,
             css,
+            js,
             schemas,
         })
     }

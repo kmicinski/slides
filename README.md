@@ -97,6 +97,7 @@ themes/default/
   theme.toml        [reveal] options, passed to Reveal.initialize() as-is
   base.css          what markdown produces on its own: type, lists, code, tables, chrome
   highlight.css     code colours (highlight.js classes)
+  *.js              optional scripts the player runs once the deck has started
   fonts/            referenced from the CSS by relative URL
   starter.md        what a new deck starts from
   schemas/
@@ -106,7 +107,7 @@ themes/default/
 
 A **schema** is any class an author writes by hand — `title-slide`,
 `section-divider`, `big-point`, `two-col`, `callout`, `figure`, `footer` in
-the default theme (cis400 adds `stat`, `source`, `playground`, `trace`).
+the default theme (cis400 adds `stat`, `source`, `playground`, `trace`, `peel`).
 Adding a slide design means adding one CSS file and one example; nothing is
 compiled. The API lists schemas with their examples so a tool driving the deck
 knows the vocabulary, and can write new ones (say, from a photo of a Keynote
@@ -128,6 +129,8 @@ style="width: 40%" -->` sizes the image), `<!-- title: … -->` names the deck. 
 anywhere but code — including inside raw HTML blocks such as callouts, and
 across lines even when a continuation line starts with `+` or `=`. Fenced code
 is highlighted by language; untagged fences are auto-detected, as before.
+Lines named after the language, as in reveal (```` ```python [4-5] ````),
+number the block and mark those lines.
 Math errors and stray `$` show up as markers in the editor.
 
 ## API for tools

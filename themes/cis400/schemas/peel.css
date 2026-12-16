@@ -1,0 +1,34 @@
+/* ---------- Peel: code peeled off into the course's editor (peel.js) ---------- */
+
+/* the button on a code block, for the author alone */
+.reveal pre .peel-off {
+  display: none;
+  position: absolute;
+  top: 10px;
+  right: 8px;
+  z-index: 3;
+  font: 600 13px/1 -apple-system, "Segoe UI", Helvetica, Arial, sans-serif;
+  letter-spacing: 0.02em;
+  color: var(--su-orange-deep);
+  background: rgba(255, 255, 255, 0.85);
+  border: 1px solid rgba(247, 105, 0, 0.35);
+  border-radius: 999px;
+  padding: 5px 10px;
+  cursor: pointer;
+  opacity: 0.55;
+  transition: opacity 0.12s ease, border-color 0.12s ease;
+}
+.peel-author .reveal pre .peel-off { display: inline-block; }
+.reveal pre:hover .peel-off, .reveal pre .peel-off:focus { opacity: 1; border-color: var(--su-orange); }
+.reveal.overview pre .peel-off, .print-pdf .reveal pre .peel-off { display: none; }
+@media print { .reveal pre .peel-off { display: none; } }
+
+/* the lines of a problem that are the class's to write: marked, and the rest left as readable as ever */
+/* (reveal lays a numbered block out as a table, which is not one of the theme's tables) */
+.reveal pre table.hljs-ln { width: 100%; margin: 0; border: none; border-radius: 0; background: none; font-size: inherit; }
+.reveal pre table.hljs-ln td { padding: 0; border: none; background: none; color: inherit; }
+.reveal pre table.hljs-ln tr:nth-child(even) td { background: none; }
+.reveal pre table.hljs-ln td.hljs-ln-numbers { width: 1%; padding-left: 7px; padding-right: 1em; text-align: right; opacity: 0.4; user-select: none; }
+.reveal .hljs.has-highlights tr:not(.highlight-line) { opacity: 1; }
+.reveal .hljs.has-highlights tr.highlight-line td { background: rgba(247, 105, 0, 0.14); }
+.reveal .hljs.has-highlights tr.highlight-line td.hljs-ln-numbers { opacity: 1; color: var(--su-orange-deep); box-shadow: inset 3px 0 0 var(--su-orange); }
