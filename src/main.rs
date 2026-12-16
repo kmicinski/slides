@@ -15,7 +15,10 @@
 //! `TRUST_PROXY_AUTH=true` (the proxy's `Remote-User` header is the login;
 //! see `auth.rs`), `SLIDES_MCP_TOKEN` (bearer token for the `/mcp` endpoint;
 //! unset ⇒ disabled; see `mcp.rs`), `SLIDES_AGENT_MODEL` (the in-app agent's
-//! model; see `agent.rs`), `SLIDES_DEFAULT_THEME` (see `theme.rs`).
+//! model; see `agent.rs`), `SLIDES_DEFAULT_THEME` (see `theme.rs`),
+//! `SLIDES_VOICE_MODEL` (the fast model that takes dictation; see `voice.rs`),
+//! `SLIDES_CONNECTOR_TOKEN` (the same MCP tools at `/connector/mcp/<token>`,
+//! for clients that can only be given a URL; unset ⇒ off; see `mcp.rs`).
 
 mod agent;
 mod assets;
@@ -29,6 +32,7 @@ mod pages;
 mod player;
 mod review;
 mod theme;
+mod voice;
 
 use axum::routing::{delete, get, post, put};
 use axum::response::IntoResponse;
@@ -48,6 +52,11 @@ pub struct App {
     /// otherwise the rest are members of the decks that list them (members.rs).
     pub admins: Vec<String>,
     pub mcp_token: Option<String>,
+    /// `SLIDES_CONNECTOR_TOKEN`: the MCP endpoint for clients that take a URL (mcp.rs).
+    pub connector_token: Option<String>,
+    /// The deck last worked on by voice or in an editor: what a tool means
+    /// when it names none (voice.rs).
+    pub active: Mutex<Option<String>>,
     pub agent: agent::Agent,
     pub sessions: Mutex<HashSet<String>>,
     pub docs: Mutex<BTreeMap<String, Doc>>,
@@ -130,6 +139,9 @@ async fn main() -> anyhow::Result<()> {
             .collect(),
         agent: agent::Agent::new(&bind, mcp_token.as_deref()),
         mcp_token,
+        // A URL-borne secret: refuse short ones.
+        connector_token: env::var("SLIDES_CONNECTOR_TOKEN").ok().filter(|t| t.len() >= 32),
+        active: Default::default(),
         sessions: Default::default(),
         docs: Default::default(),
     });
@@ -162,6 +174,9 @@ async fn main() -> anyhow::Result<()> {
     let editing = Router::new()
         .route("/new", axum::routing::post(pages::create))
         .route("/edit/{name}", get(pages::editor))
+        // Voice (voice.rs): the phone page, and one sentence over HTTP.
+        .route("/voice/{name}", get(pages::voice))
+        .route("/api/decks/{name}/say", post(api::say))
         .route("/api/decks", get(api::decks))
         .route("/api/decks/{name}", get(api::get_deck).put(api::put_deck))
         // Review mode + the in-app agent (the editor's drawer; see review.rs, agent.rs)
@@ -174,6 +189,15 @@ async fn main() -> anyhow::Result<()> {
             "/api/decks/{name}/members/{user}",
             delete(api::remove_member),
         )
+        // Assets: drag-and-drop uploads, the Assets tab, Ask attachments (assets.rs).
+        .route(
+            "/api/decks/{name}/assets",
+            get(api::assets)
+                .post(api::upload_asset)
+                // Photos are big; the default body limit is 2 MB.
+                .layer(axum::extract::DefaultBodyLimit::max(64 << 20)),
+        )
+        .route("/api/decks/{name}/assets/{*file}", delete(api::delete_asset))
         .route("/api/decks/{name}/state", get(api::get_state))
         .route("/api/decks/{name}/review", put(api::put_review))
         .route(
@@ -213,6 +237,10 @@ async fn main() -> anyhow::Result<()> {
         .route("/static/{file}", get(pages::static_file))
         // Outside the gate: mcp.rs checks its own bearer token.
         .route("/mcp", post(mcp::handler))
+        // The same tools for clients that are given a URL, not a header (a
+        // Claude custom connector): the token is a path segment.
+        .route("/connector/mcp", post(mcp::connector_header).get(mcp::no_stream))
+        .route("/connector/mcp/{token}", post(mcp::connector_path).get(mcp::no_stream))
         .merge(editing)
         .nest("/deck", decks)
         .nest_service("/engine", ServeDir::new(app.root.join("engine")))
@@ -221,7 +249,7 @@ async fn main() -> anyhow::Result<()> {
 
     let listener = tokio::net::TcpListener::bind(&bind).await?;
     eprintln!(
-        "slides: {} deck(s) under {}, {}, MCP {}, agent {} — http://{bind}/",
+        "slides: {} deck(s) under {}, {}, MCP {}, connector {}, agent {} — http://{bind}/",
         app.docs.lock().unwrap().len(),
         app.root.display(),
         if app.trust_proxy {
@@ -236,6 +264,7 @@ async fn main() -> anyhow::Result<()> {
         } else {
             "off (set SLIDES_MCP_TOKEN)"
         },
+        if app.connector_token.is_some() { "on" } else { "off" },
         match app.agent.available() {
             Ok(_) => format!("on ({})", app.agent.model),
             Err(e) => format!("off ({e})"),

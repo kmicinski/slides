@@ -122,7 +122,9 @@ Reload the editor page after changing a theme.
 reveal's markdown conventions, unchanged from the course decks:
 `---` between blank lines starts a slide, `--` a vertical sub-slide, `Note:`
 starts speaker notes, `<!-- .slide: class="big-point" -->` sets attributes on
-the slide, `<!-- title: … -->` names the deck. `$…$` and `$$…$$` are LaTeX,
+the slide, `<!-- .element: class="fragment" -->` on the element it follows (the
+preceding sibling, else the enclosing one — `![](fig.png) <!-- .element:
+style="width: 40%" -->` sizes the image), `<!-- title: … -->` names the deck. `$…$` and `$$…$$` are LaTeX,
 anywhere but code — including inside raw HTML blocks such as callouts, and
 across lines even when a continuation line starts with `+` or `=`. Fenced code
 is highlighted by language; untagged fences are auto-detected, as before.
@@ -165,22 +167,38 @@ through untouched. Tools (`src/mcp.rs`):
 | `replace_slide` / `insert_slide` / `delete_slide` | edit one slide by position; separators are managed for you |
 | `list_themes` / `get_theme` | themes and their schemas with examples — the vocabulary |
 | `get_schema` / `put_schema` | one schema's CSS + example; write to add a slide design |
+| `list_assets` | the deck's assets: images in the deck folder (pixel size + the markdown to use them) and PDFs in its sources |
+| `view_asset` | look at an image of the deck — the reply carries it as an image (downscaled); an SVG comes back as its source |
+| `upload_asset` | add an image or PDF from bytes (`data`, base64) or from text (`text`, an SVG the model drew itself) |
 | `fetch_asset` | download a public URL into the deck: images go on slides as `![](file)`, PDFs into the deck's sources |
 | `pdf_text` / `render_pdf_page` | find where a figure is in a fetched PDF, look at the page (the reply carries a preview image), and cut a region out to a PNG in the deck folder |
-| `list_assets` | images in the deck folder and PDFs in its sources |
+| `delete_asset` | remove an image or PDF (applies at once — files are not under review mode) |
 | `open_changeset` | review mode: group the writes that follow under a title the author can accept or reject in one go |
 | `get_proposal` / `await_review` / `withdraw_proposal` | review mode: see each changeset and op's status (incl. which other writers' ops it `conflicts` with) and the author's comments, wait for a decision, take an op or a changeset back |
+| `where_am_i` / `goto_slide` / `dictate` / `say` | for a client the author is talking to: where they are, take them to a slide, write their dictation, pass a spoken sentence through — see [Voice](#voice) |
 
-Assets: a deck folder is public, so images the tools save there are served
-at `/deck/<name>/<file>` and go into `export.zip`; slides use them as
-`![caption](file.png)`. Downloaded PDFs live in `decks/<name>/.sources/`,
-which is neither served (dotfiles are 404 on the deck router — that also
-keeps `.slides.json` private) nor exported. Fetching is limited to public
-http(s) hosts: nothing on the LAN or the host itself. The PDF tools need
-poppler (`pdfinfo`, `pdftotext`, `pdftoppm`; the image installs
-`poppler-utils`). The in-app agent knows the routine — fetch the paper,
-`pdf_text` for "Figure 1", look at the page, crop, check the preview, put the
-markdown on a slide.
+Assets: a deck folder is public, so images in it are served at
+`/deck/<name>/<file>` and go into `export.zip`; slides use them as
+`![caption](file.png)`. PDFs live in `decks/<name>/.sources/`, which is
+neither served (dotfiles are 404 on the deck router — that also keeps
+`.slides.json` private) nor exported. The author's way in is the editor:
+**drop image files anywhere on the page** and they are uploaded to the deck
+folder (`POST /api/decks/<name>/assets?name=…`, raw bytes; the type is
+sniffed; a phone's HEIC is converted to JPEG on the way in by libheif's
+`heif-convert`, which the image installs) — dropped onto the text, the image's markdown is also inserted at
+the drop point; dropped onto the ✦ Ask composer (or pasted into it, or
+picked with its 📎 button) it is *attached* to the question; the **Assets**
+tab lists everything with insert / copy / ask / delete. An attachment is
+named at the end of the message (`` Attached: `photo.jpg` (4032×3024) ``) and
+the agent looks at it with `view_asset` — which hands the image back as an
+image content block, downscaled to 1200 px — before placing it. Names are
+confined to the deck folder (`..` and dot-segments are stripped) and the
+server keeps the real extension. Fetching is limited to public http(s)
+hosts: nothing on the LAN or the host itself. The PDF tools need poppler
+(`pdfinfo`, `pdftotext`, `pdftoppm`; the image installs `poppler-utils`).
+The in-app agent knows the routine — fetch the paper, `pdf_text` for
+"Figure 1", look at the page, crop, check the preview, put the markdown on
+a slide.
 
 Slides are addressed by their 1-based position in presentation order (the
 "n of m" the player shows). Slide edits are spliced into the source under the
@@ -249,7 +267,9 @@ edits* switch in the editor header (on by default; `src/review.rs`):
 **✦ Ask** opens a chat with an agent that edits the deck for you
 (`src/agent.rs`). It is a headless `claude -p` run whose only tools are this
 server's own MCP endpoint over loopback, so in review mode its edits arrive as
-proposals in the same panel; the cursor's slide is passed as context. Every
+proposals in the same panel; the cursor's slide is passed as context, and
+images attached to the question (dropped, pasted or picked — see Assets
+above) are already in the deck and named in the message for `view_asset`. Every
 question is its own **thread** — its own `claude` session (follow-ups
 `--resume` it; transcripts under `$HOME/.claude`), transcript and changesets —
 and threads run **in parallel**: the Ask tab is an inbox of threads with live
@@ -280,6 +300,82 @@ inserts after 14, no arithmetic on positions that do not exist yet), and
 `list_slides` / `get_deck` report the theme the deck actually renders with,
 so the agent can go straight to `get_theme`.
 
+## Voice
+
+Press **🎙 voice** in the editor header (or F8) and talk (`src/voice.rs`,
+`web/src/voice.ts`). A strip along the bottom shows what was heard, what came
+of it, and — in a colour you can read from across the room — the **mode**:
+what the microphone is for. Speech is ambiguous ("next" is a command, or the
+first word of a sentence), and waiting to find out is what makes a voice
+interface slow; so the author says which it is.
+
+| Mode | What speech does | Say |
+|---|---|---|
+| **Navigate** (blue; the default) | every word is a command and nothing is written, so nothing waits: each is carried out as it is heard | “next” · “back” · “next, next, back” · “slide 12” · “back two” · “last” · a slide's title (“closures”) · “the slide about closures” |
+| **Dictate** (green) | what is said is written into the slide under the cursor by a small fast model (the *scribe*, `SLIDES_VOICE_MODEL`) — as slide markdown, not a transcript. About a second after the sentence. | just talk · “new slide called …” · “title …” · “bullet …” · “speaker note …” · “delete this slide” · “next slide” · “scratch that” · “take over and …” |
+| **✦ Ask** (gold) | what is said is a message for the agent: it fills the Ask tab's box as you talk, and “send” starts (or continues) an ✦ Ask thread, shown in that tab | talk it through · “send” · “scratch that” · “clear” · then “accept” / “reject” |
+
+Switch by saying “navigation mode”, “dictation mode” or “ask mode” (or
+“navigate”, “dictate”, “brainstorm”), in any mode, mid-sentence — or click
+the mode in the strip. The part of the page the voice acts on carries the
+mode's colour: the preview, the text, or the Ask tab. “undo”, “accept”,
+“reject”, “where am I” and “stop listening” work in every mode.
+
+**Why it is fast.** The browser's recogniser only calls a sentence finished
+a second or so after the speaker stops. The page therefore sends every
+*interim* transcript too, and the server acts on those: in Navigate mode
+each command word as it arrives (a number waits for a short pause — “slide 1”
+may become “slide 12”); in the other modes a *callout* at the end of what
+has been said so far — “… closes over y. Next slide.” — the moment it is
+heard, with the words before it becoming dictation for the slide they were
+said on. The finished sentence then finds its commands already done. If what
+was done early turns out not to be what was said, the pointer is put back.
+
+Dictation is the author's own words, so it applies directly and is undone by
+voice (or ⌘Z); review mode is for tools. What goes to the agent is reviewed
+like any other ✦ Ask. Speech recognition is the browser's (Chrome, Edge,
+Safari); nothing is installed. The server logs one line per sentence
+(`voice <deck> [mode]: "…" -> action`), which is the place to look when
+something felt slow or went wrong.
+
+**The pointer.** The server keeps, per deck, the slide the author is on:
+editors report their cursor's slide, and a navigation command moves the
+pointer and every open page follows — the editor moves its cursor, a
+stand-alone live view (`/deck/<name>/live` on a projector) turns the page.
+That is also what lets a remote tool ask where you are and take you somewhere
+(below).
+
+**On a phone:** `/voice/<name>` (the *voice* link in the deck list) is the
+live deck with a microphone under it and nothing else. It follows the same
+pointer, so it works as a remote for the editor on the desk, or alone.
+
+**Through a tool.** The MCP endpoint has four tools for a client you are
+*talking to* — Claude Code driven by voice, or a Claude app with this server
+added as a connector:
+
+| Tool | |
+|---|---|
+| `where_am_i` | the deck and slide the author is on, with its source; whether anyone has it open |
+| `goto_slide` | by position, `first`/`last`/`next`/`previous`, or `about` — every open editor and live view follows |
+| `dictate` | the author's words as a slide's markdown, written straight in (never a proposal; undone by `say("undo")`) |
+| `say` | one sentence through the same pipeline as the microphone |
+
+`deck` is optional on these: without it they mean the deck last used by voice
+or in an editor. A tool's `say` gets the whole pipeline whatever mode the
+microphone is in (modes are for the microphone). An ✦ Ask run cannot call `goto_slide`, `dictate` or `say` —
+it proposes, it does not steer the author or write past review. Every
+sentence, whichever way it arrived, is one code path (`voice::say`), and what
+it did is broadcast to all of the deck's pages.
+
+Clients that take a server URL but cannot send a header (a Claude custom
+connector) use `https://slides.example.com/connector/mcp/<SLIDES_CONNECTOR_TOKEN>`
+— the same tools, the token in the path (32+ characters; unset ⇒ off). Let it
+past the proxy's login like `/mcp`, and strip `Remote-User` there too.
+
+A tool is slower than the microphone: each sentence is a turn of the model
+you are talking to before anything reaches this server (seconds), where the
+editor's own 🎙 reacts to navigation in tens of milliseconds.
+
 ## Running it for real
 
 ```
@@ -302,6 +398,8 @@ other proxy has to meet.
 | `SLIDES_MCP_TOKEN` | unset ⇒ `/mcp` off | bearer token for the MCP endpoint |
 | `SLIDES_DEFAULT_THEME` | `default` | theme for decks that name none, and the new-deck form's preselection |
 | `SLIDES_AGENT_MODEL` / `SLIDES_AGENT_EFFORT` | `claude-opus-5` / `medium` | the ✦ Ask agent's defaults |
+| `SLIDES_VOICE_MODEL` | `claude-haiku-5-5` | the scribe: the fast model that takes dictation (needs the `claude` CLI, like the agent; without it a dictated sentence is added as a bullet, verbatim) |
+| `SLIDES_CONNECTOR_TOKEN` | unset ⇒ off | the MCP tools at `/connector/mcp/<token>` for clients given a URL, not a header (32+ characters) |
 | `ANTHROPIC_API_KEY` | unset | credentials for the agent's `claude` CLI (or mount an OAuth credentials file) |
 
 Behind a proxy that does its own login (Authelia, oauth2-proxy, basic auth …),
@@ -311,7 +409,8 @@ proxy must then (a) require login for everything except the public player
 paths — `/deck/<name>/` and its assets, `/engine/*`, `/themes/*` — but
 including `/deck/<name>/live`, `…/ws` and `…/thumb`, and (b) strip any
 client-supplied `Remote-User` on the paths it lets through anonymously,
-`/mcp` included. Tools reach `/api` with whatever session the proxy accepts.
+`/mcp` and `/connector/*` included. Tools reach `/api` with whatever session
+the proxy accepts.
 
 If the proxy lets in more people than the deck authors, name the authors in
 `SLIDES_ADMINS=kris,kat`. Everyone else is a *member*: the deck list, editor,

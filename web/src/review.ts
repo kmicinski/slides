@@ -23,8 +23,15 @@
 // is in the shared fork (each is previewed on its own, `view=op`) and neither
 // can be accepted until the author keeps one or — the usual choice — has the
 // agent merge them, which starts a merge thread whose proposal replaces both.
+//
+// "Assets" lists the images in the deck folder (served with the deck; slides
+// use them as `![](file)`). Files get there by drag-and-drop anywhere on the
+// editor page (editor.ts routes the drop here), the tab's add… button, or as
+// attachments on a question — those are uploaded first, then named in the
+// message so the agent can view_asset them.
 
-import type { AgentEvent, ChangesetView, OpView, StateView, ThreadView } from "./protocol.js";
+import type { AgentEvent, Asset, AssetsView, ChangesetView, OpView, StateView, ThreadView } from "./protocol.js";
+import * as ui from "./ui.js";
 
 export interface Host {
   deck: string;
@@ -36,6 +43,10 @@ export interface Host {
   compare(op: OpView | null): void;
   /** 1-based position of the slide under the cursor, and its heading, if known. */
   cursorSlide(): { slide: number; heading: string } | null;
+  /** Insert text (an image's markdown) at the editor cursor, on its own line. */
+  insertText(text: string): void;
+  /** The header's status line. */
+  status(s: string): void;
 }
 
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
@@ -113,26 +124,115 @@ export function init(host: Host) {
   let proposedShown = false;
 
   // tabs
-  const show = (tab: "ask" | "review") => {
+  type Tab = "ask" | "review" | "assets";
+  const show = (tab: Tab) => {
     drawer.hidden = false;
     document.documentElement.style.setProperty("--drawer-width", "400px");
     for (const b of drawer.querySelectorAll<HTMLButtonElement>("nav button[data-tab]")) b.classList.toggle("active", b.dataset.tab === tab);
     $("tab-ask").hidden = tab !== "ask";
     $("tab-review").hidden = tab !== "review";
+    $("tab-assets").hidden = tab !== "assets";
     if (tab === "ask") $("ask-input").focus();
+    if (tab === "assets") void refreshAssets();
   };
   const close = () => {
     drawer.hidden = true;
     document.documentElement.style.setProperty("--drawer-width", "0px");
   };
-  for (const b of drawer.querySelectorAll<HTMLButtonElement>("nav button[data-tab]")) b.onclick = () => show(b.dataset.tab as "ask" | "review");
+  for (const b of drawer.querySelectorAll<HTMLButtonElement>("nav button[data-tab]")) b.onclick = () => show(b.dataset.tab as Tab);
   $("drawer-close").onclick = close;
   $("open-ask").onclick = () => show("ask");
   $("open-review").onclick = () => show("review");
+  $("open-assets").onclick = () => show("assets");
+
+  // ---- Assets: upload, list, insert, delete
+  const assetsEl = $("assets");
+  let assets: AssetsView | null = null;
+  const fmtBytes = (n: number) => n < 1024 ? `${n} B` : n < 1 << 20 ? `${(n / 1024).toFixed(0)} KB` : `${(n / (1 << 20)).toFixed(1)} MB`;
+  const isAsset = (file: string) => /\.(png|jpe?g|gif|webp|svg|pdf)$/i.test(file);
+  /** Uploads files to the deck folder one by one; returns what landed (errors are reported, not thrown). */
+  const upload = async (files: File[]): Promise<Asset[]> => {
+    const done: Asset[] = [];
+    const bad: string[] = [];
+    for (const f of files) {
+      host.status(`uploading ${f.name}…`);
+      try {
+        const r = await fetch(api(`assets?name=${encodeURIComponent(f.name)}`), { method: "POST", body: f });
+        if (!r.ok) throw new Error(await r.text());
+        done.push((await r.json()) as Asset);
+      } catch (e) {
+        bad.push(`${f.name}: ${(e as Error).message}`);
+      }
+    }
+    host.status(done.length ? `added ${done.map((a) => a.file).join(", ")}` : "");
+    for (const b of bad) ui.toast(`could not add ${b}`, "error");
+    if (done.length && !$("tab-assets").hidden) void refreshAssets();
+    return done;
+  };
+  const refreshAssets = async () => {
+    try {
+      const r = await fetch(api("assets"));
+      if (!r.ok) throw new Error(await r.text());
+      assets = (await r.json()) as AssetsView;
+    } catch (e) {
+      assetsEl.innerHTML = `<p class="empty">${esc((e as Error).message)}</p>`;
+      return;
+    }
+    renderAssets();
+  };
+  const removeAsset = async (file: string) => {
+    if (!(await ui.confirm({ title: `Delete ${file}?`, body: "It is removed from the deck folder; slides that use it will show a broken image.", ok: "delete", danger: true }))) return;
+    try {
+      const r = await fetch(api(`assets/${file.split("/").map(encodeURIComponent).join("/")}`), { method: "DELETE" });
+      if (!r.ok) throw new Error(await r.text());
+    } catch (e) {
+      ui.toast((e as Error).message, "error");
+    }
+    void refreshAssets();
+  };
+  const renderAssets = () => {
+    if (!assets) return;
+    const cards: HTMLElement[] = [];
+    const button = (into: HTMLElement, label: string, title: string, fn: () => void) => {
+      const b = document.createElement("button");
+      b.textContent = label; b.title = title; b.onclick = fn;
+      into.append(b);
+    };
+    for (const a of assets.images) {
+      const el = document.createElement("div");
+      el.className = "asset";
+      el.innerHTML = `<div class="pic" title="open full size"><img src="${esc(a.url)}?v=${a.bytes}" alt="${esc(a.file)}" loading="lazy"></div>
+        <div class="a-name" title="${esc(a.file)}">${esc(a.file)}</div>
+        <div class="a-meta">${a.px ? `${a.px[0]}×${a.px[1]} · ` : ""}${fmtBytes(a.bytes)}</div>
+        <div class="row"></div>`;
+      el.querySelector<HTMLElement>(".pic")!.onclick = () => window.open(a.url, "_blank");
+      const row = el.querySelector<HTMLElement>(".row")!;
+      button(row, "insert", "put its markdown at the cursor", () => { host.insertText(a.markdown); host.status(`inserted ${a.markdown}`); });
+      button(row, "copy", "copy its markdown", () => { void navigator.clipboard?.writeText(a.markdown); host.status(`copied ${a.markdown}`); });
+      button(row, "ask", "attach it to a question for the agent", () => { attachAsset(a); show("ask"); });
+      button(row, "delete", "remove the file from the deck folder", () => void removeAsset(a.file));
+      cards.push(el);
+    }
+    for (const p of assets.pdfs) {
+      const el = document.createElement("div");
+      el.className = "asset pdf";
+      el.innerHTML = `<div class="pic">PDF</div><div class="a-name" title="${esc(p.file)}">${esc(p.file)}</div><div class="a-meta">${fmtBytes(p.bytes)} · sources (not served)</div><div class="row"></div>`;
+      const row = el.querySelector<HTMLElement>(".row")!;
+      button(row, "ask", "attach it to a question for the agent", () => { attachAsset({ file: p.file, url: "", markdown: "", bytes: p.bytes }); show("ask"); });
+      button(row, "delete", "remove the file", () => void removeAsset(p.file));
+      cards.push(el);
+    }
+    assetsEl.replaceChildren(...cards);
+    if (!cards.length) assetsEl.innerHTML = `<p class="empty">No images yet. Drop image files anywhere on this page to add them to the deck (dropping onto the text also places them at the cursor), or paste one into a question.</p>`;
+  };
+  const assetsFile = $<HTMLInputElement>("assets-file");
+  $("assets-add").onclick = () => assetsFile.click();
+  assetsFile.onchange = () => { void upload(Array.from(assetsFile.files ?? [])); assetsFile.value = ""; };
 
   // review mode toggle (header)
   const reviewBox = $<HTMLInputElement>("review-mode");
-  reviewBox.onchange = () => post(api("review"), { review: reviewBox.checked }).catch((e) => alert(e.message));
+  const oops = (e: Error) => ui.toast(e.message, "error");
+  reviewBox.onchange = () => post(api("review"), { review: reviewBox.checked }).catch(oops);
 
   // ---- Ask: the inbox of threads, and the open thread
   const threadsEl = $("threads");
@@ -175,6 +275,34 @@ export function init(host: Host) {
   effortSel.onchange = () => { try { localStorage.setItem("slides.ask.effort", effortSel.value); } catch {} };
 
   const runOpts = () => ({ model: modelSel.value || null, effort: effortSel.value || null });
+
+  // attachments on the next question: uploaded to the deck first, named in the message on send
+  const chips = $("ask-attachments");
+  let attached: Asset[] = [];
+  const renderChips = () => {
+    chips.hidden = !attached.length;
+    chips.replaceChildren(...attached.map((a) => {
+      const el = document.createElement("span");
+      el.className = "chip";
+      el.innerHTML = `${a.url ? `<img src="${esc(a.url)}" alt="">` : "📄"}<span class="chip-name" title="${esc(a.file)}">${esc(a.file)}</span><button type="button" title="remove from the question (the file stays in the deck)">×</button>`;
+      el.querySelector("button")!.onclick = () => { attached = attached.filter((x) => x !== a); renderChips(); };
+      return el;
+    }));
+  };
+  const attachAsset = (a: Asset) => { if (!attached.some((x) => x.file === a.file)) attached.push(a); renderChips(); input.focus(); };
+  /** Upload files and attach what landed. */
+  const attach = async (files: File[]) => {
+    const ok = files.filter((f) => isAsset(f.name) || f.type.startsWith("image/") || f.type === "application/pdf");
+    if (!ok.length) return;
+    for (const a of await upload(ok)) attachAsset(a);
+  };
+  const askFile = $<HTMLInputElement>("ask-file");
+  $("ask-attach").onclick = () => askFile.click();
+  askFile.onchange = () => { void attach(Array.from(askFile.files ?? [])); askFile.value = ""; };
+  input.addEventListener("paste", (e) => {
+    const files = Array.from(e.clipboardData?.files ?? []);
+    if (files.length) { e.preventDefault(); void attach(files); }
+  });
 
   /** Pending ops a thread has on the table (through its changesets), and how many are in conflict. */
   const threadPending = (t: ThreadView) => {
@@ -277,33 +405,37 @@ export function init(host: Host) {
   const openThread = (id: number | null) => { open = id; syncAsk(); if (id !== null) input.focus(); };
   $("thread-back").onclick = () => openThread(null);
   $("thread-stop").onclick = () => { if (open !== null) void post(api("agent/stop"), { thread: open }).catch(() => {}); };
-  $("thread-close").onclick = () => {
+  $("thread-close").onclick = async () => {
     const t = threadOf(open);
-    if (t && (!t.running || confirm("This thread is still working. Stop it and drop the thread?"))) {
-      void post(api(`agent/thread/${t.id}/close`)).then(() => openThread(null)).catch((e) => alert(e.message));
-    }
+    if (!t) return;
+    if (t.running && !(await ui.confirm({ title: "Drop this thread?", body: "It is still working; it will be stopped. Its proposals stay.", ok: "stop and drop", danger: true }))) return;
+    void post(api(`agent/thread/${t.id}/close`)).then(() => openThread(null)).catch(oops);
   };
 
   const send = async () => {
     const message = input.value.trim();
-    if (!message) return;
+    if (!message && !attached.length) return;
     const t = threadOf(open);
     if (t?.running) return;
     const at = host.cursorSlide();
     try {
-      const r = await post(api("agent"), { message, slide: at?.slide ?? null, thread: t?.id ?? null, ...runOpts() });
+      const r = await post(api("agent"), { message, slide: at?.slide ?? null, thread: t?.id ?? null, attachments: attached.map((a) => a.file), ...runOpts() });
       const { thread } = (await r.json()) as { thread: number };
       input.value = "";
+      attached = [];
+      renderChips();
       runs.set(thread, { phase: "starting…", startedAt: Date.now(), draft: "" });
       // Asked from the inbox: stay there, so the next question can go straight out.
       if (t) renderThread();
     } catch (e) {
-      alert((e as Error).message);
+      ui.toast((e as Error).message, "error");
     }
   };
   sendBtn.onclick = (e) => { e.preventDefault(); void send(); };
   input.onkeydown = (e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); void send(); } };
-  $("ask-new").onclick = () => { if (confirm("Drop every conversation with the agent? Proposals stay.")) void post(api("agent/reset")).then(() => openThread(null)).catch((e) => alert(e.message)); };
+  $("ask-new").onclick = async () => {
+    if (await ui.confirm({ title: "Drop every conversation with the agent?", body: "Running threads are stopped. Proposals stay.", ok: "clear all", danger: true })) void post(api("agent/reset")).then(() => openThread(null)).catch(oops);
+  };
   const updateContext = () => {
     const at = host.cursorSlide();
     $("ask-context").textContent = at ? `cursor: slide ${at.slide}${at.heading ? " · " + at.heading : ""}` : "";
@@ -318,13 +450,13 @@ export function init(host: Host) {
     host.showProposed(on, at);
   };
   showBox.onchange = () => { if (showBox.checked) select(null); setProposed(showBox.checked); };
-  $("clear-resolved").onclick = () => post(api("proposal/clear")).catch((e) => alert(e.message));
+  $("clear-resolved").onclick = () => post(api("proposal/clear")).catch(oops);
 
   const opsEl = $("ops");
   const act = (op: OpView, action: string, comment = "") =>
-    post(api(`proposal/${op.id}/${action}`), { comment }).catch((e) => alert(e.message));
-  const askComment = (op: OpView) => {
-    const c = prompt("Tell the agent what to change about this proposal:", op.comment);
+    post(api(`proposal/${op.id}/${action}`), { comment }).catch(oops);
+  const askComment = async (op: OpView) => {
+    const c = await ui.prompt({ title: `Comment on ${where(op)}`, body: "Tell the agent what to change about this proposal. It reads the comment with its next message. ⌘/Ctrl+Enter sends.", ok: "comment", input: { value: op.comment, multiline: true, placeholder: "e.g. keep the old heading, and shorter bullets" } });
     if (c !== null) void act(op, "comment", c);
   };
   /** Settle a conflict: keep this op, keep one rival, or have a merge thread reconcile them all. */
@@ -335,7 +467,7 @@ export function init(host: Host) {
         const { thread } = (await r.json()) as { thread: number };
         runs.set(thread, { phase: "starting…", startedAt: Date.now(), draft: "" });
       })
-      .catch((e) => alert(e.message));
+      .catch(oops);
   const rivalsOf = (op: OpView) => op.conflicts.map((id) => state?.ops.find((o) => o.id === id)).filter((o): o is OpView => !!o);
   const csOf = (op: OpView) => state?.changesets.find((c) => c.id === op.changeset) ?? null;
   const rivalLabel = (r: OpView) => { const cs = csOf(r); return `#${r.id}${cs ? " · " + titleOf(cs) : ""}`; };
@@ -344,11 +476,11 @@ export function init(host: Host) {
     post(api(`changeset/${cs.id}/${action}`)).then(async (r) => {
       const v = (await r.json()) as StateView & { result?: { skipped?: { op: number; why: string }[] } };
       const skipped = v.result?.skipped ?? [];
-      if (action === "accept" && skipped.length) alert(`${skipped.length} change${skipped.length > 1 ? "s" : ""} could not be merged and stay${skipped.length > 1 ? "" : "s"} pending:\n` + skipped.map((s) => `· ${s.why}`).join("\n"));
-    }).catch((e) => alert(e.message));
-  const confirmBatch = (cs: ChangesetView, action: "accept" | "reject") => {
+      if (action === "accept" && skipped.length) ui.toast(`${skipped.length} change${skipped.length > 1 ? "s" : ""} could not be merged and stay${skipped.length > 1 ? "" : "s"} pending: ` + skipped.map((s) => s.why).join("; "), "error");
+    }).catch(oops);
+  const confirmBatch = async (cs: ChangesetView, action: "accept" | "reject") => {
     const n = cs.pending + (action === "reject" ? cs.stale : 0);
-    if (n <= 1 || confirm(`${action === "accept" ? "Accept" : "Reject"} all ${n} pending changes in “${titleOf(cs)}”?`)) void batch(cs, action);
+    if (n <= 1 || (await ui.confirm({ title: `${action === "accept" ? "Accept" : "Reject"} all ${n} pending changes?`, body: `In “${titleOf(cs)}”.`, ok: `${action} all`, danger: action === "reject" }))) void batch(cs, action);
   };
 
   let selected: number | null = null; // op id shown in compare mode
@@ -389,14 +521,14 @@ export function init(host: Host) {
     const i = ps.findIndex((o) => o.id === selected);
     select(ps[i < 0 ? (d > 0 ? 0 : ps.length - 1) : (i + d + ps.length) % ps.length]);
   };
-  const acceptRest = () => { const op = current(); const cs = op && csOf(op); if (cs) confirmBatch(cs, "accept"); };
+  const acceptRest = () => { const op = current(); const cs = op && csOf(op); if (cs) void confirmBatch(cs, "accept"); };
   $("cmp-prev").onclick = () => step(-1);
   $("cmp-next").onclick = () => step(1);
   $("cmp-close").onclick = () => select(null);
   $("cmp-accept").onclick = () => { const op = current(); if (op) void act(op, "accept"); };
   $("cmp-accept-all").onclick = acceptRest;
   $("cmp-reject").onclick = () => { const op = current(); if (op) void act(op, "reject"); };
-  $("cmp-comment").onclick = () => { const op = current(); if (op) askComment(op); };
+  $("cmp-comment").onclick = () => { const op = current(); if (op) void askComment(op); };
   $("cmp-merge").onclick = () => { const op = current(); if (op?.conflicts.length) void settle(op, "merge"); };
   $("cmp-keep").onclick = () => { const op = current(); if (op?.conflicts.length) void settle(op, "keep"); };
   $("cmp-keep-other").onclick = () => { const op = current(); if (op?.conflicts.length) void settle(op, "keep_other", op.conflicts[0]); };
@@ -411,7 +543,7 @@ export function init(host: Host) {
       case "a": if (op && !conflicted) void act(op, "accept"); break;
       case "A": acceptRest(); break;
       case "r": if (op) void act(op, "reject"); break;
-      case "c": if (op) askComment(op); break;
+      case "c": if (op) void askComment(op); break;
       case "m": if (op && conflicted) void settle(op, "merge"); break;
       case "k": if (op && conflicted) void settle(op, "keep"); break;
       case "o": if (op && conflicted) void settle(op, "keep_other", op.conflicts[0]); break;
@@ -456,7 +588,7 @@ export function init(host: Host) {
     if (op.status === "pending") {
       if (!op.stale && !conflicted) button(actions, "accept", "accept", () => void act(op, "accept"));
       button(actions, "reject", "", () => void act(op, "reject"));
-      button(actions, op.comment ? "edit comment" : "comment", "", () => askComment(op));
+      button(actions, op.comment ? "edit comment" : "comment", "", () => void askComment(op));
       if (op.stale) {
         const why = document.createElement("span"); why.className = "why"; why.textContent = "the slide changed since this was proposed";
         actions.append(why);
@@ -507,9 +639,9 @@ export function init(host: Host) {
     if (cs.pending) {
       button("review", "", "step through this changeset slide by slide", () => { const first = pendingOps(cs.id)[0]; if (first) select(first); });
       const n = cs.pending - cs.conflicted;
-      if (n) button(n > 1 ? `accept all ${n}` : "accept", "accept", cs.conflicted ? "accept every pending change that is not in conflict" : "accept every pending change in this changeset", () => confirmBatch(cs, "accept"));
+      if (n) button(n > 1 ? `accept all ${n}` : "accept", "accept", cs.conflicted ? "accept every pending change that is not in conflict" : "accept every pending change in this changeset", () => void confirmBatch(cs, "accept"));
     }
-    if (live) button(live > 1 ? "reject all" : "reject", "", "reject every pending change in this changeset", () => confirmBatch(cs, "reject"));
+    if (live) button(live > 1 ? "reject all" : "reject", "", "reject every pending change in this changeset", () => void confirmBatch(cs, "reject"));
     if (!actions.children.length) actions.remove();
     const opsBox = el.querySelector<HTMLElement>(".cs-ops")!;
     opsBox.replaceChildren(...ops.map(card));
@@ -559,6 +691,23 @@ export function init(host: Host) {
   };
 
   return {
+    /** Files dropped on the page (editor.ts): add them to the deck; returns what landed. */
+    upload,
+    /** Files dropped or pasted on the question: add them to the deck and attach them. */
+    attach,
+    showAssets() { show("assets"); },
+    /** Voice, Ask mode: the tab opens, and what is being said fills the box (voice.ts). */
+    showAsk() { if (drawer.hidden || $("tab-ask").hidden) show("ask"); },
+    voiceDraft(text: string) {
+      if (text && (drawer.hidden || $("tab-ask").hidden)) show("ask");
+      input.value = text;
+      input.scrollTop = input.scrollHeight;
+    },
+    /** A spoken request became this thread: show it. */
+    showThread(id: number) {
+      if (drawer.hidden || $("tab-ask").hidden) show("ask");
+      openThread(id);
+    },
     onState(s: StateView) {
       const first = !state;
       state = s;

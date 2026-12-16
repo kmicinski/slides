@@ -7,6 +7,8 @@
 //!   new horizontal slide; `--` likewise starts a vertical slide in the same column;
 //! * `Note:` at the start of a line begins the slide's speaker notes;
 //! * an HTML comment `<!-- .slide: attr="value" ... -->` sets attributes on the slide's `<section>`;
+//! * `<!-- .element: attr="value" ... -->` sets attributes on the element it follows
+//!   (the preceding sibling, else the enclosing element) — see [`element_attributes`];
 //! * `<!-- title: ... -->` and `<!-- theme: ... -->` anywhere set the deck title and theme;
 //! * `$...$` / `$$...$$` is LaTeX, rendered here by KaTeX (never inside code) — also
 //!   inside raw HTML blocks such as callouts, where the markdown parser sees no markdown;
@@ -173,7 +175,10 @@ impl Renderer {
         }
         let mut out = String::with_capacity(md.len() * 2);
         pulldown_cmark::html::push_html(&mut out, events.into_iter());
-        out
+        element_attributes(&out, &mut |comment, problem| {
+            let line = md.find(comment).map(&line_of).unwrap_or(first_line);
+            diags.push(Diagnostic { line, message: problem.to_string() });
+        })
     }
 
     /// Math in a raw HTML block (a callout, a column layout). The old build
@@ -419,6 +424,307 @@ fn stamp(html: &str, line: usize) -> String {
     }
 }
 
+/// reveal's markdown plugin lets `<!-- .element: attr="value" … -->` set
+/// attributes on the element the comment follows: the nearest preceding
+/// sibling element (text and `<br>` don't count), else the element enclosing
+/// the comment — so `![](a.png) <!-- .element: style="width: 40%" -->` sizes
+/// the image and `- point <!-- .element: class="fragment" -->` makes the item
+/// a fragment. That plugin never runs here (markdown is rendered server-side),
+/// so apply them to the rendered HTML the same way and drop the comment.
+/// `report(comment, problem)` is called for each comment that could not be applied.
+fn element_attributes(html: &str, report: &mut dyn FnMut(&str, &str)) -> String {
+    if !html.contains(".element") {
+        return html.to_string();
+    }
+    const VOID: &[&str] = &[
+        "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param",
+        "source", "track", "wbr",
+    ];
+    enum Tok<'a> {
+        Raw(&'a str),
+        Open {
+            name: String,
+            attrs: Attrs,
+            self_closing: bool,
+            raw: &'a str,
+            touched: bool,
+        },
+        Close {
+            name: String,
+            raw: &'a str,
+        },
+        Comment {
+            raw: &'a str,
+            body: &'a str,
+        },
+    }
+    // Tokenise into tags, comments and everything else kept verbatim.
+    let mut toks = Vec::new();
+    let bytes = html.as_bytes();
+    let (mut i, mut text) = (0, 0);
+    while i < bytes.len() {
+        if bytes[i] != b'<' {
+            i += 1;
+            continue;
+        }
+        let rest = &html[i..];
+        let tok = if let Some(body) = rest.strip_prefix("<!--") {
+            body.find("-->").map(|end| {
+                (
+                    Tok::Comment {
+                        raw: &rest[..end + 7],
+                        body: &body[..end],
+                    },
+                    end + 7,
+                )
+            })
+        } else {
+            parse_tag(rest).map(|t| {
+                let raw = &rest[..t.len];
+                let tok = if t.closing {
+                    Tok::Close { name: t.name, raw }
+                } else {
+                    Tok::Open {
+                        name: t.name,
+                        attrs: t.attrs,
+                        self_closing: t.self_closing,
+                        raw,
+                        touched: false,
+                    }
+                };
+                (tok, t.len)
+            })
+        };
+        let Some((tok, len)) = tok else {
+            i += 1;
+            continue;
+        };
+        if text < i {
+            toks.push(Tok::Raw(&html[text..i]));
+        }
+        // Script and style bodies are not markup.
+        let opaque = match &tok {
+            Tok::Open { name, .. } if name == "script" || name == "style" => Some(name.clone()),
+            _ => None,
+        };
+        toks.push(tok);
+        i += len;
+        text = i;
+        if let Some(name) = opaque {
+            let close = format!("</{name}");
+            i += html[i..]
+                .to_ascii_lowercase()
+                .find(&close)
+                .unwrap_or(html.len() - i);
+        }
+    }
+    if text < html.len() {
+        toks.push(Tok::Raw(&html[text..]));
+    }
+
+    // Walk the tree as reveal does: per open element, remember the last
+    // closed child so a comment can target it; the root frame is the slide.
+    struct Frame {
+        open: Option<usize>,
+        name: String,
+        last: Option<usize>,
+    }
+    let mut stack = vec![Frame {
+        open: None,
+        name: String::new(),
+        last: None,
+    }];
+    for idx in 0..toks.len() {
+        match &toks[idx] {
+            Tok::Open {
+                name, self_closing, ..
+            } => {
+                if *self_closing || VOID.contains(&name.as_str()) {
+                    if name != "br" {
+                        stack.last_mut().unwrap().last = Some(idx);
+                    }
+                } else {
+                    stack.push(Frame {
+                        open: Some(idx),
+                        name: name.clone(),
+                        last: None,
+                    });
+                }
+            }
+            Tok::Close { name, .. } => {
+                // The root frame has no name, so a stray close tag never pops it.
+                if let Some(depth) = stack.iter().rposition(|f| &f.name == name) {
+                    let open = stack[depth].open;
+                    stack.truncate(depth);
+                    if name != "br" {
+                        stack.last_mut().unwrap().last = open;
+                    }
+                }
+            }
+            Tok::Comment { raw, body } => {
+                let (raw, body) = (*raw, *body);
+                let Some(spec) = body.trim().strip_prefix(".element") else {
+                    continue;
+                };
+                let spec = spec.trim_start();
+                let spec = spec.strip_prefix(':').unwrap_or(spec);
+                let attrs = parse_attrs(spec, false).map(|a| a.0).unwrap_or_default();
+                if attrs.is_empty() {
+                    report(raw, "`.element` needs attributes, e.g. <!-- .element: class=\"fragment\" -->");
+                    continue;
+                }
+                let frame = stack.last().unwrap();
+                let Some(target) = frame.last.or(frame.open) else {
+                    report(raw, "`.element` has no element before it to attach to");
+                    continue;
+                };
+                let Tok::Open {
+                    attrs: existing,
+                    touched,
+                    ..
+                } = &mut toks[target]
+                else {
+                    unreachable!("frames only point at opening tags")
+                };
+                for (k, v) in attrs {
+                    match existing.iter_mut().find(|(n, _)| n.eq_ignore_ascii_case(&k)) {
+                        Some(e) => e.1 = v,
+                        None => existing.push((k, v)),
+                    }
+                }
+                *touched = true;
+                toks[idx] = Tok::Raw("");
+            }
+            Tok::Raw(_) => {}
+        }
+    }
+
+    let mut out = String::with_capacity(html.len());
+    for tok in &toks {
+        match tok {
+            Tok::Raw(s) => out.push_str(s),
+            Tok::Comment { raw, .. } | Tok::Close { raw, .. } => out.push_str(raw),
+            Tok::Open {
+                raw, touched: false, ..
+            } => out.push_str(raw),
+            Tok::Open {
+                name,
+                attrs,
+                self_closing,
+                ..
+            } => {
+                out.push('<');
+                out.push_str(name);
+                for (k, v) in attrs {
+                    out.push(' ');
+                    out.push_str(k);
+                    out.push_str("=\"");
+                    out.push_str(&v.replace('"', "&quot;"));
+                    out.push('"');
+                }
+                out.push_str(if *self_closing { " />" } else { ">" });
+            }
+        }
+    }
+    out
+}
+
+type Attrs = Vec<(String, String)>;
+
+/// A tag parsed from the start of a string by [`parse_tag`].
+struct ParsedTag {
+    /// Lower-cased.
+    name: String,
+    attrs: Attrs,
+    self_closing: bool,
+    /// `</name>` rather than `<name>`.
+    closing: bool,
+    /// Bytes of source the tag spans.
+    len: usize,
+}
+
+/// `<name attr="v" …>` or `</name>` at the start of `s`.
+fn parse_tag(s: &str) -> Option<ParsedTag> {
+    let closing = s.starts_with("</");
+    let start = if closing { 2 } else { 1 };
+    let name_len = s[start..]
+        .bytes()
+        .take_while(|c| c.is_ascii_alphanumeric() || b"-_:".contains(c))
+        .count();
+    if name_len == 0 || !s.as_bytes()[start].is_ascii_alphabetic() {
+        return None;
+    }
+    let name = s[start..start + name_len].to_ascii_lowercase();
+    let (attrs, self_closing, len) = parse_attrs(&s[start + name_len..], true)?;
+    Some(ParsedTag {
+        name,
+        attrs,
+        self_closing,
+        closing,
+        len: start + name_len + len,
+    })
+}
+
+/// Attributes — `name`, `name=value`, `name="value"`, `name='value'` — up to the
+/// end of `s`, or up to the `>` when `in_tag`: (attributes, ended with `/>`,
+/// bytes consumed including the `>`). None when a tag or quote never closes.
+fn parse_attrs(s: &str, in_tag: bool) -> Option<(Attrs, bool, usize)> {
+    let b = s.as_bytes();
+    let mut attrs = Vec::new();
+    let mut self_closing = false;
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            c if c.is_ascii_whitespace() => i += 1,
+            b'=' => i += 1,
+            b'>' if in_tag => return Some((attrs, self_closing, i + 1)),
+            b'/' if in_tag => {
+                self_closing = b.get(i + 1) == Some(&b'>');
+                i += 1;
+            }
+            _ => {
+                let start = i;
+                while i < b.len()
+                    && !b[i].is_ascii_whitespace()
+                    && b[i] != b'='
+                    && !(in_tag && (b[i] == b'>' || b[i] == b'/'))
+                {
+                    i += 1;
+                }
+                let name = s[start..i].to_string();
+                let mut j = i;
+                while j < b.len() && b[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                let mut value = String::new();
+                if b.get(j) == Some(&b'=') {
+                    j += 1;
+                    while j < b.len() && b[j].is_ascii_whitespace() {
+                        j += 1;
+                    }
+                    match b.get(j) {
+                        Some(&q) if q == b'"' || q == b'\'' => {
+                            let end = s[j + 1..].find(q as char)?;
+                            value = s[j + 1..j + 1 + end].to_string();
+                            j += end + 2;
+                        }
+                        _ => {
+                            let start = j;
+                            while j < b.len() && !b[j].is_ascii_whitespace() && !(in_tag && b[j] == b'>') {
+                                j += 1;
+                            }
+                            value = s[start..j].to_string();
+                        }
+                    }
+                    i = j;
+                }
+                attrs.push((name, value));
+            }
+        }
+    }
+    if in_tag { None } else { Some((attrs, false, i)) }
+}
+
 pub fn escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
@@ -511,6 +817,28 @@ mod tests {
         assert!(
             code.contains("<pre data-line=\"14\"><code>plain\n</code></pre>"),
             "{code}"
+        );
+    }
+
+    #[test]
+    fn element_comments_set_attributes() {
+        let deck = Renderer::default().render(
+            "![](a.png) <!-- .element: style=\"width: 200px\" -->\n\n- one <!-- .element: class=\"fragment\" -->\n- two\n\npara\n<!-- .element: class=\"big\" data-x -->\n\n<div class=\"callout\">\n\ninside <!-- .element: class=\"note\" -->\n\n</div>\n\n---\n\n<!-- .element: class=\"lost\" -->\n\n<!-- .element -->\n",
+        );
+        let html = &deck.columns[0][0].html;
+        assert!(html.contains("<img src=\"a.png\" alt=\"\" style=\"width: 200px\" />"), "image: {html}");
+        assert!(html.contains("<li data-line=\"3\" class=\"fragment\">one"), "list item: {html}");
+        assert!(html.contains("<li data-line=\"4\">two"), "untouched sibling: {html}");
+        assert!(html.contains("<p data-line=\"6\" class=\"big\" data-x=\"\">para</p>"), "own-line comment targets the paragraph before it: {html}");
+        assert!(html.contains("<p data-line=\"11\" class=\"note\">inside"), "inside raw html: {html}");
+        assert!(!html.contains(".element"), "applied comments are removed: {html}");
+        let lost = &deck.columns[1][0].html;
+        assert_eq!(lost.matches(".element").count(), 2, "unapplied comments stay: {lost}");
+        assert_eq!(
+            deck.diagnostics.iter().map(|d| d.line).collect::<Vec<_>>(),
+            vec![17, 19],
+            "{:?}",
+            deck.diagnostics
         );
     }
 

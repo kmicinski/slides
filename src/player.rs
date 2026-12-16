@@ -75,6 +75,12 @@ pub fn html_with(
         // The preview lives in an iframe: keep it out of the page's URL and history.
         options.insert("hash".into(), false.into());
         options.insert("history".into(), false.into());
+        // reveal.js turns into a scrolling page below 435px wide. The preview is
+        // always a deck — on a phone too (the voice page), and its scroll view
+        // does not survive slides being patched in.
+        options.insert("scrollActivationWidth".into(), serde_json::Value::Null);
+        // The author is steering it, often by voice: turn the page briskly.
+        options.insert("transitionSpeed".into(), "fast".into());
     }
     for (k, v) in extra {
         options.insert(k.clone(), v.clone());

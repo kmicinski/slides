@@ -1,16 +1,18 @@
-//! Deck assets: files fetched from the web, and figures cut out of PDFs.
+//! Deck assets: files the author drops into the editor, files fetched from
+//! the web, and figures cut out of PDFs.
 //!
 //! Images live in the deck folder itself — served at `/deck/<name>/<file>`
 //! and exported with the deck — so a slide refers to one as `![…](file.png)`.
-//! Downloaded PDFs go to `decks/<name>/.sources/`, which is neither served
-//! (dotfiles are 404 on the deck router) nor exported. The PDF work shells
-//! out to poppler: `pdfinfo`, `pdftotext`, `pdftoppm`.
+//! PDFs go to `decks/<name>/.sources/`, which is neither served (dotfiles
+//! are 404 on the deck router) nor exported. The PDF work shells out to
+//! poppler: `pdfinfo`, `pdftotext`, `pdftoppm`.
 //!
-//! These exist for the MCP tools (`fetch_asset`, `pdf_text`,
-//! `render_pdf_page`, `list_assets`): the in-app agent has no web or shell
-//! of its own, so "put Figure 1 of this paper on a slide" has to be
-//! something the server can do for it. Fetching is limited to public
-//! http(s) hosts — the agent must not become a way onto the LAN.
+//! Three ways in: `save` (bytes from the editor's drag-and-drop, the Ask
+//! composer's attachments, or the `upload_asset` MCP tool), `fetch` (a public
+//! URL, for the `fetch_asset` tool — limited to public http(s) hosts so the
+//! agent cannot become a way onto the LAN), and `render_page` (a region of a
+//! PDF page). `view` hands an image back *as an image* (downscaled) so a model
+//! can look at what the author attached; `list` and `delete` round it out.
 
 use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine;
@@ -27,6 +29,8 @@ const MAX_BYTES: u64 = 64 << 20;
 /// Longest edge of the preview image a render returns inline.
 const PREVIEW_PX: f64 = 1000.0;
 const SOURCES: &str = ".sources";
+/// What counts as an image asset, by extension.
+const IMAGE_EXTS: [&str; 6] = ["png", "jpg", "jpeg", "gif", "webp", "svg"];
 
 // ---------------------------------------------------------------------------
 // Names and paths
@@ -112,11 +116,17 @@ fn base(url: &reqwest::Url) -> String {
 enum Kind {
     Pdf,
     Image(&'static str),
+    /// Apple's HEIC/HEIF (what an iPhone hands you): converted to JPEG on the way in.
+    Heic,
 }
 
 fn sniff(head: &[u8], ctype: &str) -> Option<Kind> {
     if head.starts_with(b"%PDF-") {
         return Some(Kind::Pdf);
+    }
+    // ISO BMFF: a `ftyp` box with an HEIF brand. (AVIF would be `avif`; not handled.)
+    if head.len() >= 12 && &head[4..8] == b"ftyp" && matches!(&head[8..12], b"heic" | b"heix" | b"hevc" | b"hevx" | b"mif1" | b"msf1" | b"heif") {
+        return Some(Kind::Heic);
     }
     if head.starts_with(b"\x89PNG") {
         return Some(Kind::Image("png"));
@@ -132,6 +142,7 @@ fn sniff(head: &[u8], ctype: &str) -> Option<Kind> {
     }
     match ctype {
         "application/pdf" => Some(Kind::Pdf),
+        "image/heic" | "image/heif" => Some(Kind::Heic),
         "image/svg+xml" => Some(Kind::Image("svg")),
         "image/png" => Some(Kind::Image("png")),
         "image/jpeg" => Some(Kind::Image("jpg")),
@@ -256,22 +267,28 @@ pub async fn fetch(deck_dir: &Path, deck: &str, url: &str, name: Option<&str>) -
         let _ = tokio::fs::remove_file(&tmp).await;
         return Err(e);
     }
-    let Some(kind) = sniff(&head, &ctype) else {
+    let Some(mut kind) = sniff(&head, &ctype) else {
         let _ = tokio::fs::remove_file(&tmp).await;
-        bail!("{url} is {}, not a PDF or an image (png, jpg, gif, webp, svg)", if ctype.is_empty() { "of unknown type".to_string() } else { ctype });
+        bail!("{url} is {}, not a PDF or an image (png, jpg, gif, webp, svg, heic)", if ctype.is_empty() { "of unknown type".to_string() } else { ctype });
     };
+    let mut converted = false;
+    if kind == Kind::Heic {
+        // Convert in place: the temp file becomes the JPEG.
+        let r = heic_to_jpeg(&tmp).await;
+        let _ = tokio::fs::remove_file(&tmp).await;
+        tokio::fs::write(&tmp, r?).await?;
+        total = tokio::fs::metadata(&tmp).await?.len();
+        kind = Kind::Image("jpg");
+        converted = true;
+    }
 
     let wanted = name.map(str::trim).filter(|n| !n.is_empty()).map(String::from).unwrap_or_else(|| base(&url));
-    let rel = match kind {
-        Kind::Pdf => Path::new(SOURCES).join(with_ext(clean_name(&wanted)?, "pdf")),
-        Kind::Image(ext) => {
-            let p = clean_name(&wanted)?;
-            // Keep a matching extension the author chose; otherwise add the real one.
-            let keep = p.extension().is_some_and(|e| {
-                let e = e.to_ascii_lowercase();
-                e == ext || (ext == "jpg" && e == "jpeg")
-            });
-            if keep { p } else { with_ext(p, ext) }
+    let wanted = if converted { strip_heic(&wanted) } else { wanted };
+    let rel = match place(kind, &wanted) {
+        Ok(rel) => rel,
+        Err(e) => {
+            let _ = tokio::fs::remove_file(&tmp).await;
+            return Err(e);
         }
     };
     let dest = deck_dir.join(&rel);
@@ -288,20 +305,223 @@ pub async fn fetch(deck_dir: &Path, deck: &str, url: &str, name: Option<&str>) -
     if url.as_str() != asked {
         v["note"] = json!(format!("{asked} is a viewer page; fetched the PDF it shows instead"));
     }
+    if converted {
+        v["converted"] = json!("heic");
+    }
+    describe(&mut v, kind, &dest, deck).await?;
+    Ok(v)
+}
+
+/// `photo.heic` → `photo`, so the converted file is `photo.jpg`, not `photo.heic.jpg`.
+fn strip_heic(name: &str) -> String {
+    let lower = name.to_ascii_lowercase();
+    for ext in [".heic", ".heif", ".hif"] {
+        if lower.ends_with(ext) {
+            return name[..name.len() - ext.len()].to_string();
+        }
+    }
+    name.to_string()
+}
+
+/// Converts a HEIC file to JPEG bytes with libheif's `heif-convert` (the
+/// decoder lives in C; the image installs `libheif-examples`). Rotation and
+/// mirroring stored in the file are applied, as the phone's own viewer does.
+async fn heic_to_jpeg(heic: &Path) -> Result<Vec<u8>> {
+    let out = std::env::temp_dir().join(format!("slides-heic-{}-{:x}.jpg", std::process::id(), rand::random::<u64>()));
+    let res = Command::new("heif-convert")
+        .args(["-q", "88", &s(heic), &s(&out)])
+        .output()
+        .await
+        .context("running heif-convert (is libheif-examples installed?)");
+    let bytes = match res {
+        Ok(o) if o.status.success() => tokio::fs::read(&out).await.context("heif-convert wrote no image"),
+        Ok(o) => Err(anyhow!("heif-convert failed: {}", String::from_utf8_lossy(&o.stderr).trim())),
+        Err(e) => Err(e),
+    };
+    let _ = tokio::fs::remove_file(&out).await;
+    bytes
+}
+
+/// Where a file of `kind` named `wanted` goes, relative to the deck folder:
+/// images in the folder itself, PDFs under `.sources/`. A matching extension
+/// the author chose is kept; otherwise the real one is added.
+fn place(kind: Kind, wanted: &str) -> Result<PathBuf> {
+    Ok(match kind {
+        Kind::Heic => bail!("HEIC is converted before it is placed"),
+        Kind::Pdf => Path::new(SOURCES).join(with_ext(clean_name(wanted)?, "pdf")),
+        Kind::Image(ext) => {
+            let p = clean_name(wanted)?;
+            let keep = p.extension().is_some_and(|e| {
+                let e = e.to_ascii_lowercase();
+                e == ext || (ext == "jpg" && e == "jpeg")
+            });
+            if keep { p } else { with_ext(p, ext) }
+        }
+    })
+}
+
+/// Fills in the reply for a file just written: its kind, where a slide finds
+/// it, and what to do next.
+async fn describe(v: &mut Value, kind: Kind, dest: &Path, deck: &str) -> Result<()> {
+    let file = v["file"].as_str().unwrap_or_default().to_string();
     match kind {
+        Kind::Heic => bail!("HEIC is converted before it is described"),
         Kind::Pdf => {
             v["kind"] = json!("pdf");
-            v["pages"] = json!(page_count(&dest).await?);
+            v["pages"] = json!(page_count(dest).await?);
             v["message"] = json!("saved to the deck's sources (not served, not exported). Next: pdf_text with a query to find the page, render_pdf_page to look at it and cut the figure out.");
         }
         Kind::Image(_) => {
             v["kind"] = json!("image");
-            v["url"] = json!(format!("/deck/{deck}/{}", v["file"].as_str().unwrap_or_default()));
-            v["markdown"] = json!(format!("![]({})", v["file"].as_str().unwrap_or_default()));
-            v["message"] = json!("saved in the deck folder: use the markdown on a slide.");
+            v["url"] = json!(format!("/deck/{deck}/{file}"));
+            v["markdown"] = json!(format!("![]({file})"));
+            if let Some((w, h)) = dimensions(dest) {
+                v["px"] = json!([w, h]);
+            }
+            v["message"] = json!(if v["converted"] == "heic" {
+                "saved in the deck folder as JPEG (converted from HEIC): use the markdown on a slide."
+            } else {
+                "saved in the deck folder: use the markdown on a slide."
+            });
         }
     }
+    Ok(())
+}
+
+/// Saves bytes the author (or a tool) handed us as a deck asset: an image into
+/// the deck folder, a PDF into its sources. The type comes from the bytes, not
+/// the name. `name` is what to call it (the real extension is added if the
+/// name's does not match).
+pub async fn save(deck_dir: &Path, deck: &str, name: &str, bytes: &[u8]) -> Result<Value> {
+    if bytes.is_empty() {
+        bail!("empty file");
+    }
+    if bytes.len() as u64 > MAX_BYTES {
+        bail!("larger than the {} MB limit", MAX_BYTES >> 20);
+    }
+    let head = &bytes[..bytes.len().min(16)];
+    let Some(kind) = sniff(head, "") else {
+        bail!("not a PDF or an image (png, jpg, gif, webp, svg, heic)");
+    };
+    let mut jpeg = Vec::new();
+    let (kind, name, bytes) = if kind == Kind::Heic {
+        let tmp = std::env::temp_dir().join(format!("slides-up-{}-{:x}.heic", std::process::id(), rand::random::<u64>()));
+        tokio::fs::write(&tmp, bytes).await?;
+        let r = heic_to_jpeg(&tmp).await;
+        let _ = tokio::fs::remove_file(&tmp).await;
+        jpeg = r?;
+        (Kind::Image("jpg"), strip_heic(name), jpeg.as_slice())
+    } else {
+        (kind, name.to_string(), bytes)
+    };
+    let rel = place(kind, &name)?;
+    let dest = deck_dir.join(&rel);
+    if let Some(parent) = dest.parent() {
+        tokio::fs::create_dir_all(parent).await?;
+    }
+    tokio::fs::write(&dest, bytes).await.with_context(|| format!("writing {}", dest.display()))?;
+    let file = rel.to_string_lossy().replace('\\', "/");
+    let mut v = json!({ "file": file, "bytes": bytes.len() });
+    if !jpeg.is_empty() {
+        v["converted"] = json!("heic");
+    }
+    describe(&mut v, kind, &dest, deck).await?;
     Ok(v)
+}
+
+/// Pixel size of a raster image, from its header.
+fn dimensions(path: &Path) -> Option<(u32, u32)> {
+    image::image_dimensions(path).ok()
+}
+
+/// An image the author named, as the path under the deck folder — never a
+/// dotfile, never outside the folder, and it must exist.
+fn find_image(deck_dir: &Path, file: &str) -> Result<(PathBuf, String)> {
+    let rel = clean_name(file)?;
+    let ext = rel.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()).unwrap_or_default();
+    if !IMAGE_EXTS.contains(&ext.as_str()) {
+        bail!("{file} is not an image (png, jpg, gif, webp, svg)");
+    }
+    let path = deck_dir.join(&rel);
+    if !path.is_file() {
+        bail!("no such image in this deck: {file} (see list_assets)");
+    }
+    Ok((path, rel.to_string_lossy().replace('\\', "/")))
+}
+
+/// How an attachment is named in the agent's message: `` `photo.jpg` (4032×3024) ``
+/// or `` `.sources/paper.pdf` (12 pages) ``. Errors unless it is an asset of the deck.
+pub async fn attachment_meta(deck_dir: &Path, file: &str) -> Result<String> {
+    if file.to_ascii_lowercase().ends_with(".pdf") {
+        let path = find_pdf(deck_dir, file)?;
+        let rel = path.strip_prefix(deck_dir).unwrap_or(&path).to_string_lossy().replace('\\', "/");
+        return Ok(format!("`{rel}` ({} pages)", page_count(&path).await?));
+    }
+    let (path, rel) = find_image(deck_dir, file)?;
+    Ok(match dimensions(&path) {
+        Some((w, h)) => format!("`{rel}` ({w}×{h})"),
+        None => format!("`{rel}`"),
+    })
+}
+
+/// Longest edge of the image a `view` returns inline.
+const VIEW_PX: u32 = 1200;
+
+/// An image of the deck, for a model to look at: the reply carries it as an
+/// image content block, downscaled to `VIEW_PX` on its longest edge (what the
+/// model sees need not be the 12-megapixel original). SVG comes back as its
+/// source text instead — there is no rasteriser here, and the markup reads.
+pub async fn view(deck_dir: &Path, deck: &str, file: &str) -> Result<Value> {
+    let (path, rel) = find_image(deck_dir, file)?;
+    let bytes = tokio::fs::read(&path).await?;
+    let mut v = json!({ "file": rel, "url": format!("/deck/{deck}/{rel}"), "markdown": format!("![]({rel})"), "bytes": bytes.len() });
+    if rel.to_ascii_lowercase().ends_with(".svg") {
+        let (text, truncated) = clip(&String::from_utf8_lossy(&bytes), 20000);
+        v["kind"] = json!("svg");
+        v["source"] = json!(text);
+        v["truncated"] = json!(truncated);
+        return Ok(v);
+    }
+    // Decoding a big photo is CPU work: keep it off the async threads.
+    let (preview, mime, w, h) = tokio::task::spawn_blocking(move || -> Result<(Vec<u8>, &'static str, u32, u32)> {
+        let img = image::load_from_memory(&bytes).context("cannot decode the image")?;
+        let (w, h) = (img.width(), img.height());
+        let img = if w.max(h) > VIEW_PX { img.resize(VIEW_PX, VIEW_PX, image::imageops::FilterType::Triangle) } else { img };
+        // Photos go back as JPEG (a fraction of the size); anything with
+        // transparency or sharp edges as PNG.
+        let photo = !img.color().has_alpha() && bytes.starts_with(b"\xFF\xD8\xFF");
+        let mut out = std::io::Cursor::new(Vec::new());
+        let mime = if photo {
+            img.to_rgb8().write_to(&mut out, image::ImageFormat::Jpeg)?;
+            "image/jpeg"
+        } else {
+            img.write_to(&mut out, image::ImageFormat::Png)?;
+            "image/png"
+        };
+        Ok((out.into_inner(), mime, w, h))
+    })
+    .await??;
+    v["kind"] = json!("image");
+    v["px"] = json!([w, h]);
+    v["_preview"] = json!({ "data": base64::engine::general_purpose::STANDARD.encode(&preview), "mime": mime });
+    Ok(v)
+}
+
+/// Removes an asset: an image in the deck folder, or a PDF in its sources.
+/// Nothing else (`deck.md`, the player, the review state) can be reached this way.
+pub async fn delete(deck_dir: &Path, file: &str) -> Result<Value> {
+    let rel = clean_name(file.trim_start_matches(&format!("{SOURCES}/")))?;
+    let ext = rel.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()).unwrap_or_default();
+    let path = if ext == "pdf" {
+        find_pdf(deck_dir, file)?
+    } else if IMAGE_EXTS.contains(&ext.as_str()) {
+        find_image(deck_dir, file)?.0
+    } else {
+        bail!("{file} is not an asset (images and PDFs only)");
+    };
+    tokio::fs::remove_file(&path).await.with_context(|| format!("removing {}", path.display()))?;
+    let rel = path.strip_prefix(deck_dir).unwrap_or(&path).to_string_lossy().replace('\\', "/");
+    Ok(json!({ "deleted": rel }))
 }
 
 // ---------------------------------------------------------------------------
@@ -461,7 +681,7 @@ fn png_size(bytes: &[u8]) -> Option<(u32, u32)> {
 
 /// Looks at a page (no `name`), or cuts `crop` of it out to `name`.png in the
 /// deck folder. Either way the reply carries a preview image of the result
-/// (`_preview_png`, base64 — mcp.rs turns it into an image content block)
+/// (`_preview`, base64 + mime — mcp.rs turns it into an image content block)
 /// so the caller can check what it got.
 pub async fn render_page(
     deck_dir: &Path,
@@ -493,7 +713,7 @@ pub async fn render_page(
         "page_size_pt": [size.0, size.1],
         "crop": crop.map(|c| json!({ "x": c.x, "y": c.y, "w": c.w, "h": c.h })),
         "preview_px": [pw, ph],
-        "_preview_png": base64::engine::general_purpose::STANDARD.encode(&preview),
+        "_preview": { "data": base64::engine::general_purpose::STANDARD.encode(&preview), "mime": "image/png" },
     });
     match name.map(str::trim).filter(|n| !n.is_empty()) {
         None => {
@@ -520,7 +740,7 @@ pub async fn render_page(
     Ok(v)
 }
 
-/// Images in the deck folder and PDFs in its sources.
+/// Images in the deck folder (with pixel size) and PDFs in its sources.
 pub fn list(deck_dir: &Path, deck: &str) -> Result<Value> {
     let mut images = Vec::new();
     let mut pdfs = Vec::new();
@@ -534,8 +754,12 @@ pub fn list(deck_dir: &Path, deck: &str) -> Result<Value> {
         let hidden = rel.split('/').any(|seg| seg.starts_with('.'));
         if ext == "pdf" && (rel.starts_with(&format!("{SOURCES}/")) || !hidden) {
             pdfs.push(json!({ "file": rel, "bytes": size }));
-        } else if !hidden && matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg") {
-            images.push(json!({ "file": rel, "url": format!("/deck/{deck}/{rel}"), "markdown": format!("![]({rel})"), "bytes": size }));
+        } else if !hidden && IMAGE_EXTS.contains(&ext.as_str()) {
+            let mut v = json!({ "file": rel, "url": format!("/deck/{deck}/{rel}"), "markdown": format!("![]({rel})"), "bytes": size });
+            if let Some((w, h)) = dimensions(entry.path()) {
+                v["px"] = json!([w, h]);
+            }
+            images.push(v);
         }
     }
     Ok(json!({ "images": images, "pdfs": pdfs }))
@@ -560,6 +784,11 @@ mod tests {
     #[test]
     fn sniffing_prefers_magic_bytes() {
         assert!(matches!(sniff(b"%PDF-1.7 ...", "text/html"), Some(Kind::Pdf)));
+        assert!(matches!(sniff(b"\x00\x00\x00\x18ftypheic\x00\x00\x00\x00", ""), Some(Kind::Heic)));
+        assert!(matches!(sniff(b"\x00\x00\x00\x18ftypmif1\x00\x00\x00\x00", "image/heic"), Some(Kind::Heic)));
+        assert!(matches!(sniff(b"\x00\x00\x00\x18ftypisom\x00\x00\x00\x00", ""), None));
+        assert_eq!(strip_heic("IMG_0042.HEIC"), "IMG_0042");
+        assert_eq!(strip_heic("photo.jpg"), "photo.jpg");
         assert!(matches!(sniff(b"\x89PNG\r\n", ""), Some(Kind::Image("png"))));
         assert!(matches!(sniff(b"<html>", "text/html"), None));
         assert!(matches!(sniff(b"  <svg xmlns", "text/plain"), Some(Kind::Image("svg"))));

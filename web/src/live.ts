@@ -106,6 +106,11 @@ function connect() {
   ws.onmessage = (ev) => {
     const m = JSON.parse(ev.data) as ServerMsg;
     if (m.type === "patch") apply(m.cols);
+    // On its own (a second screen, a projector) the live view follows the
+    // deck's pointer when someone asks to go somewhere — "go to slide 7" by
+    // voice, a tool's goto_slide (src/voice.rs). Inside a page, that page
+    // drives it (the `goto` message below).
+    if (m.type === "focus" && m.explicit && window.parent === window) goto(m.h, m.v);
   };
   ws.onclose = () => setTimeout(connect, 1000);
 }
@@ -124,6 +129,25 @@ window.addEventListener("message", (e) => {
 // still loading) — those messages are lost. Tell it we are listening now, and
 // it repeats what it wants (see `Player` in editor.ts).
 if (window.parent !== window) window.parent.postMessage({ type: "ready" }, location.origin);
+
+// ---- files dropped on the preview -------------------------------------------
+// A drag over the iframe is the iframe's, not the editor page's: tell the
+// editor when one starts and ends (it highlights where a drop would land) and
+// hand it the files on drop — it uploads them to the deck's assets.
+
+if (window.parent !== window) {
+  const hasFiles = (e: DragEvent) => !!e.dataTransfer && Array.from(e.dataTransfer.types).includes("Files");
+  const tell = (on: boolean) => window.parent.postMessage({ type: "drag", on }, location.origin);
+  document.addEventListener("dragenter", (e) => { if (hasFiles(e)) { e.preventDefault(); tell(true); } });
+  document.addEventListener("dragover", (e) => { if (hasFiles(e)) { e.preventDefault(); e.dataTransfer!.dropEffect = "copy"; } });
+  document.addEventListener("dragleave", (e) => { if (hasFiles(e) && !e.relatedTarget) tell(false); });
+  document.addEventListener("drop", (e) => {
+    if (!hasFiles(e)) return;
+    e.preventDefault();
+    tell(false);
+    window.parent.postMessage({ type: "files", files: Array.from(e.dataTransfer!.files) }, location.origin);
+  });
+}
 
 // ---- click → source line ------------------------------------------------------
 

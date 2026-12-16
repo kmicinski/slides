@@ -29,7 +29,8 @@ RUN cargo build --release
 FROM debian:bookworm-slim
 # git + certs: the in-app agent runs the `claude` CLI, which expects them.
 # poppler-utils: pdftoppm / pdftotext / pdfinfo for the fetch_asset / pdf tools (src/assets.rs).
-RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates poppler-utils && rm -rf /var/lib/apt/lists/*
+# libheif-examples: heif-convert, so HEIC photos dropped in from a phone become JPEGs.
+RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates poppler-utils libheif-examples && rm -rf /var/lib/apt/lists/*
 ARG CLAUDE_CLI=0
 # The installer wants curl and a HOME; it lands a native binary under
 # $HOME/.local/share/claude and a symlink in $HOME/.local/bin. Keep only the binary.

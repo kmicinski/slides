@@ -70,7 +70,32 @@ export interface StateView {
   conflicts: number;
   agent: { threads: ThreadView[] };
 }
+/** An image in the deck folder (src/assets.rs `list`). */
+export interface Asset { file: string; url: string; markdown: string; px?: [number, number]; bytes: number }
+export interface AssetsView { images: Asset[]; pdfs: { file: string; bytes: number }[] }
 export interface AgentEvent { kind: "start" | "text" | "tool" | "error" | "done" | "phase" | "delta"; thread: number; text?: string; model?: string; effort?: string }
+
+/** Where the deck's pointer is (src/voice.rs `Place`). */
+export interface Place { slide: number; of: number; h: number; v: number; line: number; heading: string }
+/** What a spoken sentence led to (src/voice.rs). `did` carries where the pointer now is. */
+export type VoiceMode = "nav" | "dictate" | "ask";
+
+export interface VoiceEvent {
+  kind: "heard" | "working" | "did" | "mode" | "thread";
+  text: string;
+  /** What the microphone is for (on every `did`, and on `mode`). */
+  mode?: VoiceMode;
+  /** (`mode`) Ask mode's message so far. */
+  draft?: string;
+  /** (`thread`) the Ask thread a spoken request went to. */
+  thread?: number;
+  ok?: boolean;
+  /** goto | edit | new_slide | delete | undo | accept | reject | agent | agent_done | where | stop | mode | draft | ignored | error | dup | merged */
+  action?: string;
+  slide?: number;
+  of?: number;
+  heading?: string;
+}
 
 export type ServerMsg =
   | { type: "text"; text: string }
@@ -78,15 +103,19 @@ export type ServerMsg =
   | { type: "patch"; cols: PatchSlide[][]; diags: Diagnostic[] }
   | { type: "saved"; error?: string }
   | { type: "state"; state: StateView }
-  | { type: "agent"; event: AgentEvent };
+  | { type: "agent"; event: AgentEvent }
+  | ({ type: "focus"; explicit: boolean } & Place)
+  | { type: "voice"; event: VoiceEvent };
 
 export type ClientMsg =
   | { type: "sync" }
   | { type: "edit"; changes: Edit[]; hash: number }
-  | { type: "view"; proposed: boolean; op?: number };
+  | { type: "view"; proposed: boolean; op?: number }
+  | { type: "at"; slide: number }
+  | { type: "say"; text: string; interim?: boolean; settled?: boolean; utt?: number };
 
 export function socketUrl(): string {
-  const deck = location.pathname.split("/")[2]; // /deck/<name>/live or /edit/<name>
+  const deck = location.pathname.split("/")[2]; // /deck/<name>/live, /voice/<name> or /edit/<name>
   const name = location.pathname.startsWith("/edit/") ? location.pathname.slice(6) : deck;
   return `${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/deck/${name}/ws`;
 }

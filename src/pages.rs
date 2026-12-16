@@ -18,6 +18,9 @@ pub async fn static_file(Path(file): Path<String>) -> Response {
         "live.js" => ("text/javascript", include_str!("../web/dist/live.js")),
         "protocol.js" => ("text/javascript", include_str!("../web/dist/protocol.js")),
         "review.js" => ("text/javascript", include_str!("../web/dist/review.js")),
+        "ui.js" => ("text/javascript", include_str!("../web/dist/ui.js")),
+        "voice.js" => ("text/javascript", include_str!("../web/dist/voice.js")),
+        "voicepage.js" => ("text/javascript", include_str!("../web/dist/voicepage.js")),
         "editor.css" => ("text/css", include_str!("../web/editor.css")),
         "favicon.svg" => ("image/svg+xml", include_str!("../web/favicon.svg")),
         _ => return StatusCode::NOT_FOUND.into_response(),
@@ -41,8 +44,8 @@ pub async fn index(State(app): State<Shared>, headers: HeaderMap) -> Html<String
     let docs = app.docs.lock().unwrap();
     let rows: String = live::by_recency(docs.iter()).into_iter().filter(|(name, _)| who.as_ref().is_none_or(|w| auth::may(&app, w, name))).map(|(name, doc)| {
         let title = escape(doc.deck().title.as_deref().unwrap_or(name));
-        let edit = if editing { format!(r#" <a class="edit" href="/edit/{name}">edit</a>"#) } else { String::new() };
-        format!(r#"<li><a href="/deck/{name}/">{title}</a> <span class="name">{name}</span>{edit}</li>"#)
+        let edit = if editing { format!(r#"<span class="acts"><a href="/voice/{name}" title="navigate and dictate by voice — made for a phone">voice</a><a href="/edit/{name}">edit</a></span>"#) } else { String::new() };
+        format!(r#"<li><a href="/deck/{name}/">{title}</a><span class="name">{name}</span>{edit}</li>"#)
     }).collect();
     let form = if editing {
         let default = theme::default(&app.root).map(|t| t.name).unwrap_or_default();
@@ -64,6 +67,7 @@ pub async fn index(State(app): State<Shared>, headers: HeaderMap) -> Html<String
     };
     Html(format!(
         r#"<!doctype html><html><head><meta charset="utf-8"><title>slides</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
 <link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
 <link rel="stylesheet" href="/static/editor.css"></head>
 <body class="page"><h1>slides</h1><ul class="decks">{rows}</ul>{form}</body></html>"#
@@ -109,7 +113,7 @@ pub async fn editor(
 <body data-deck="{name}">
 <header><a href="/">decks</a><strong>{name}</strong><span id="status"></span><span class="spacer"></span>
 <label class="toggle" title="When on, edits made by tools (MCP clients, the agent) are queued as proposals you accept or reject"><input type="checkbox" id="review-mode" checked> review tool edits</label>
-<button id="open-ask" class="ask">✦ Ask</button><button id="open-review">proposals <span id="pcount2" class="count" hidden></span></button>
+<button id="mic" class="mic" title="voice: navigate, dictate and hand over by speaking (F8)">🎙 voice</button><button id="open-ask" class="ask">✦ Ask</button><button id="open-review">proposals <span id="pcount2" class="count" hidden></span></button><button id="open-assets" title="images in this deck's folder — drop files anywhere to add them">assets</button>
 <button id="share" title="let another login edit this deck too">share</button>
 <a href="/deck/{name}/" target="_blank">player</a><a href="/deck/{name}/live" target="_blank">live view</a><a href="/deck/{name}/export.zip">export</a></header>
 <main>
@@ -128,7 +132,7 @@ pub async fn editor(
   <div id="preview-badge" hidden>proposed</div>
 </div>
 <aside id="drawer" hidden>
-  <nav><button data-tab="ask" class="active">✦ Ask</button><button data-tab="review">Review <span id="pcount" class="count" hidden></span></button><span class="spacer"></span><button id="drawer-close" title="close">×</button></nav>
+  <nav><button data-tab="ask" class="active">✦ Ask</button><button data-tab="review">Review <span id="pcount" class="count" hidden></span></button><button data-tab="assets">Assets</button><span class="spacer"></span><button id="drawer-close" title="close">×</button></nav>
   <section id="tab-ask">
     <div id="threads"></div>
     <div id="thread" hidden>
@@ -136,8 +140,9 @@ pub async fn editor(
       <div id="transcript"></div>
     </div>
     <form id="ask-form">
+      <div id="ask-attachments" class="chips" hidden></div>
       <textarea id="ask-input" rows="3" placeholder="Ask for a change — several questions can run at once. Enter sends, Shift+Enter for a newline."></textarea>
-      <div class="row"><span id="ask-context" class="muted"></span><span class="spacer"></span>
+      <div class="row"><button type="button" id="ask-attach" title="attach images or a PDF — or drop or paste them into the box">📎</button><input type="file" id="ask-file" accept="image/*,.pdf" multiple hidden><span id="ask-context" class="muted"></span><span class="spacer"></span>
         <select id="ask-model" title="model"><option value="">default model</option><option value="claude-fable-5-1">fable 5.1</option><option value="claude-opus-5">opus 5</option><option value="claude-sonnet-5">sonnet 5</option></select>
         <select id="ask-effort" title="effort: how long the model thinks"><option value="low">quick</option><option value="medium">normal</option><option value="high">careful</option><option value="xhigh">thorough</option></select>
         <button type="button" id="ask-new" title="drop every thread and start over">clear all</button><button type="submit" id="ask-send">send</button></div>
@@ -147,9 +152,41 @@ pub async fn editor(
     <div class="row"><label><input type="checkbox" id="show-proposed"> show proposed deck in the preview</label><span class="spacer"></span><button id="clear-resolved">clear resolved</button></div>
     <div id="ops"></div>
   </section>
+  <section id="tab-assets" hidden>
+    <div class="row"><span class="muted">Images in the deck folder, served with the deck. Drop files anywhere to add them; onto the text to place them at the cursor.</span><span class="spacer"></span><button id="assets-add">add…</button><input type="file" id="assets-file" accept="image/*,.pdf" multiple hidden></div>
+    <div id="assets"></div>
+  </section>
 </aside>
+<div id="drop-hint" hidden>drop on the text to place it at the cursor · on a question to attach it · anywhere else to add it to the deck's assets</div>
 </main>
+<div id="voice" hidden></div>
 <script type="module" src="/static/editor.js"></script>
+</body></html>"#
+    )))
+}
+
+/// The voice page: the live deck with a microphone under it and nothing else
+/// — made for a phone. The same pipeline as the editor's 🎙 (`voice.rs`).
+pub async fn voice(
+    State(app): State<Shared>,
+    Path(name): Path<String>,
+) -> Result<Html<String>, StatusCode> {
+    if !valid_name(&name) || app.doc(&name).is_none() {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    Ok(Html(format!(
+        r#"<!doctype html><html><head><meta charset="utf-8"><title>{name} · voice</title>
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/static/editor.css">
+</head>
+<body class="voice-page" data-deck="{name}">
+<header><a href="/">decks</a><strong>{name}</strong><span id="vp-where"></span><span class="spacer"></span><a href="/edit/{name}">editor</a></header>
+<div id="vp-stage"><iframe id="preview" src="/deck/{name}/live"></iframe><div id="preview-badge" hidden>proposed</div></div>
+<div id="vp-pending" hidden><span id="vp-pending-text"></span><span class="spacer"></span><button id="vp-accept" class="accept">accept</button><button id="vp-reject">reject</button></div>
+<div id="voice"></div>
+<nav id="vp-keys"><button id="vp-prev" title="previous slide">◀</button><button id="mic" class="mic">🎙</button><button id="vp-next" title="next slide">▶</button></nav>
+<script type="module" src="/static/voicepage.js"></script>
 </body></html>"#
     )))
 }
@@ -247,7 +284,7 @@ pub async fn ws(
         return StatusCode::FORBIDDEN.into_response();
     }
     match app.doc(&name) {
-        Some(doc) => upgrade.on_upgrade(move |socket| live::session(socket, doc)),
+        Some(doc) => upgrade.on_upgrade(move |socket| live::session(socket, app, doc)),
         None => StatusCode::NOT_FOUND.into_response(),
     }
 }

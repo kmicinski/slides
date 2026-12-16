@@ -22,11 +22,22 @@
 //!                                                  merge {model?, effort?} — starts a merge thread → {thread}
 //! POST /api/decks/{name}/changeset/{id}/{action}   accept | reject | withdraw every pending op of a changeset
 //! POST /api/decks/{name}/proposal/clear            drop resolved ops
-//! POST /api/decks/{name}/agent         ← {message, slide?, thread?, model?, effort?}
+//! POST /api/decks/{name}/agent         ← {message, slide?, thread?, model?, effort?, attachments?: [file]}
 //!                                                  ask: a new thread, or a follow-up in `thread` → {thread}
+//!                                                  `attachments` are images already in the deck (uploaded via /assets)
 //! POST /api/decks/{name}/agent/stop    ← {thread?} stop one thread's run (all of them without)
 //! POST /api/decks/{name}/agent/reset               drop every thread
 //! POST /api/decks/{name}/agent/thread/{id}/close   drop one thread (its proposals stay)
+//! POST /api/decks/{name}/say           ← {text}    one spoken sentence (voice.rs) → {ok, action, text, slide, of, heading}
+//! ```
+//!
+//! Assets — images in the deck folder, PDFs in its sources (assets.rs); the
+//! editor's drag-and-drop, its Assets tab and the Ask composer's attachments:
+//!
+//! ```text
+//! GET    /api/decks/{name}/assets                → {images: [{file, url, markdown, px, bytes}], pdfs: [{file, bytes}]}
+//! POST   /api/decks/{name}/assets?name=<file>  ← raw bytes  → {file, url, markdown, px, kind, …}; type sniffed from the bytes
+//! DELETE /api/decks/{name}/assets/{file}         → {deleted}
 //! ```
 //!
 //! Who may edit a deck (admins always; see members.rs and `SLIDES_ADMINS`):
@@ -42,9 +53,10 @@
 use crate::deck::Diagnostic;
 use crate::review::{Action, BatchAction, Kind};
 use crate::theme::{self, Theme};
-use crate::{Shared, agent, auth, live, members, valid_name};
+use crate::{Shared, agent, assets, auth, live, members, valid_name};
 use axum::Json;
-use axum::extract::{Path, State};
+use axum::body::Bytes;
+use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
@@ -221,6 +233,10 @@ pub struct AgentMessage {
     message: String,
     #[serde(default)]
     slide: Option<usize>,
+    /// Images already in the deck folder (names as /assets reports them) the
+    /// author attached to this message.
+    #[serde(default)]
+    attachments: Vec<String>,
     /// Follow up in this thread; without it the message starts a new one.
     #[serde(default)]
     thread: Option<u32>,
@@ -260,9 +276,26 @@ pub async fn agent_send(
     Json(m): Json<AgentMessage>,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
     let doc = doc_of(&app, &name)?;
-    let message = m.message.trim().to_string();
-    if message.is_empty() {
+    let mut message = m.message.trim().to_string();
+    if message.is_empty() && m.attachments.is_empty() {
         return Err((StatusCode::BAD_REQUEST, "empty message".into()));
+    }
+    // Attachments ride along as a trailing line of the message, so they are in
+    // the transcript and the agent knows to look at them (view_asset).
+    if !m.attachments.is_empty() {
+        let dir = app.root.join("decks").join(&name);
+        let mut names = Vec::new();
+        for a in &m.attachments {
+            let v = assets::attachment_meta(&dir, a).await.map_err(bad(StatusCode::BAD_REQUEST))?;
+            names.push(v);
+        }
+        if message.is_empty() {
+            message = "Here are some files for the deck.".into();
+        }
+        message += &format!(
+            "\n\nAttached: {} — already in the deck (list_assets shows them). Look at an image with view_asset before using it and place it on a slide with its markdown; read a PDF with pdf_text / render_pdf_page.",
+            names.join(", ")
+        );
     }
     let mut context = format!("- Date: {}\n", date_today());
     if let Some(s) = m.slide {
@@ -284,6 +317,22 @@ pub async fn agent_send(
     let thread = agent::start(app.clone(), doc, name, m.thread, message, context, opts)
         .map_err(|e| (StatusCode::CONFLICT, e))?;
     Ok((StatusCode::ACCEPTED, Json(json!({ "thread": thread }))))
+}
+
+#[derive(Deserialize)]
+pub struct Said {
+    text: String,
+}
+
+/// One sentence through the voice pipeline (`voice::say`) — what the mic
+/// sends over the socket, for scripts and shortcuts.
+pub async fn say(
+    State(app): State<Shared>,
+    Path(name): Path<String>,
+    Json(s): Json<Said>,
+) -> ApiResult<Json<Value>> {
+    let doc = doc_of(&app, &name)?;
+    Ok(Json(crate::voice::say(app.clone(), doc, name, s.text, false).await))
 }
 
 #[derive(Deserialize, Default)]
@@ -446,6 +495,47 @@ pub async fn put_schema(
         .and_then(|()| fs::write(md, files.example))
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+// ---- assets: images in the deck folder, PDFs in its sources (assets.rs) -----
+
+pub async fn assets(State(app): State<Shared>, Path(name): Path<String>) -> ApiResult<Json<Value>> {
+    doc_of(&app, &name)?;
+    let dir = app.root.join("decks").join(&name);
+    assets::list(&dir, &name).map(Json).map_err(bad(StatusCode::INTERNAL_SERVER_ERROR))
+}
+
+#[derive(Deserialize)]
+pub struct UploadQuery {
+    name: String,
+}
+
+/// Raw bytes in (the editor posts the dropped `File` as the body), the asset's
+/// description out. The type is sniffed from the bytes; the extension follows.
+pub async fn upload_asset(
+    State(app): State<Shared>,
+    Path(name): Path<String>,
+    Query(q): Query<UploadQuery>,
+    body: Bytes,
+) -> ApiResult<Json<Value>> {
+    doc_of(&app, &name)?;
+    let dir = app.root.join("decks").join(&name);
+    assets::save(&dir, &name, &q.name, &body)
+        .await
+        .map(Json)
+        .map_err(bad(StatusCode::BAD_REQUEST))
+}
+
+pub async fn delete_asset(
+    State(app): State<Shared>,
+    Path((name, file)): Path<(String, String)>,
+) -> ApiResult<Json<Value>> {
+    doc_of(&app, &name)?;
+    let dir = app.root.join("decks").join(&name);
+    assets::delete(&dir, &file)
+        .await
+        .map(Json)
+        .map_err(bad(StatusCode::NOT_FOUND))
 }
 
 // ---- members: who may edit a deck besides the admins (members.rs) -----------

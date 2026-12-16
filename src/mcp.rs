@@ -23,6 +23,16 @@
 //! Writers are told apart by the `X-Slides-Thread` header the in-app agent's
 //! runs send (`agent.rs`); a remote session has none. Two writers' ops on the
 //! same slide *conflict* and wait for the author (`review.rs`).
+//!
+//! The *voice* tools (`voice.rs`) are for a client the author is talking to:
+//! `where_am_i` (the deck and slide they are on), `goto_slide` (every open
+//! editor and live view follows), `dictate` (their own words, written straight
+//! in — not a proposal) and `say` (a sentence through the same pipeline as the
+//! editor's microphone). They take no `deck` when the author is plainly in one.
+//!
+//! The same tools are served at `/connector/mcp/<SLIDES_CONNECTOR_TOKEN>` (or
+//! `/connector/mcp` with that token as the bearer) for clients that are given
+//! a URL rather than a header — a Claude custom connector, on a phone say.
 
 use crate::deck::{self, Deck, Diagnostic, Renderer};
 use crate::review::Kind;
@@ -127,8 +137,57 @@ pub async fn handler(State(app): State<Shared>, headers: HeaderMap, body: String
     if let Err(resp) = check_bearer(&app, &headers) {
         return resp.into_response();
     }
-    let thread = thread_header(&headers);
-    let req: JsonRpcRequest = match serde_json::from_str(&body) {
+    serve(&app, thread_header(&headers), &body).await
+}
+
+fn check_connector(app: &Shared, given: &str) -> Result<(), (StatusCode, &'static str)> {
+    let Some(token) = &app.connector_token else {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "the connector is off: SLIDES_CONNECTOR_TOKEN is not set (32+ characters)",
+        ));
+    };
+    if given.len() == token.len() && bool::from(given.as_bytes().ct_eq(token.as_bytes())) {
+        Ok(())
+    } else {
+        Err((StatusCode::UNAUTHORIZED, "invalid connector token"))
+    }
+}
+
+/// `POST /connector/mcp` with `Authorization: Bearer <SLIDES_CONNECTOR_TOKEN>`.
+pub async fn connector_header(State(app): State<Shared>, headers: HeaderMap, body: String) -> Response {
+    let given = headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.strip_prefix("Bearer "))
+        .unwrap_or("");
+    match check_connector(&app, given) {
+        Ok(()) => serve(&app, None, &body).await,
+        Err(e) => e.into_response(),
+    }
+}
+
+/// `POST /connector/mcp/<SLIDES_CONNECTOR_TOKEN>`.
+pub async fn connector_path(
+    State(app): State<Shared>,
+    axum::extract::Path(token): axum::extract::Path<String>,
+    body: String,
+) -> Response {
+    match check_connector(&app, &token) {
+        Ok(()) => serve(&app, None, &body).await,
+        Err(e) => e.into_response(),
+    }
+}
+
+/// GET on the connector: this server does not stream (MCP allows answering 405).
+pub async fn no_stream() -> Response {
+    (StatusCode::METHOD_NOT_ALLOWED, "POST JSON-RPC here").into_response()
+}
+
+const INSTRUCTIONS: &str = "Slides is a live markdown → reveal.js deck editor. These tools act on the LIVE decks: the author usually has the editor open and sees every change at once. If the author is talking to you (voice): call where_am_i to learn which deck and slide they are on — they will say \"this slide\" and \"here\"; use goto_slide to take them somewhere (\"take me to slide 7\", \"go to the beginning\") — their editor and any live view follow immediately; write what they dictate with dictate (their own words, applied at once, undone with say(\"undo\")); and keep your spoken replies to a few words, since they are watching the slides, not you. Changes that are your own idea go through replace_slide / insert_slide / delete_slide, which in review mode queue as proposals the author accepts or rejects (they can say \"accept\" or \"reject\"; pass that on with say). Slides are addressed by 1-based position. A slide's source is markdown without the `---` / `--` separators; `Note:` starts speaker notes; `$…$` is LaTeX.";
+
+async fn serve(app: &Shared, thread: Option<(String, u32)>, body: &str) -> Response {
+    let req: JsonRpcRequest = match serde_json::from_str(body) {
         Ok(r) => r,
         Err(e) => return err(Value::Null, -32700, format!("parse error: {e}")),
     };
@@ -143,11 +202,12 @@ pub async fn handler(State(app): State<Shared>, headers: HeaderMap, body: String
                 "protocolVersion": PROTOCOL_VERSION,
                 "capabilities": { "tools": {} },
                 "serverInfo": { "name": SERVER_NAME, "version": SERVER_VERSION },
+                "instructions": INSTRUCTIONS,
             }),
         ),
         "ping" => ok(id, json!({})),
         "tools/list" => ok(id, json!({ "tools": tool_catalog() })),
-        "tools/call" => match tools_call(&app, req.params, thread).await {
+        "tools/call" => match tools_call(app, req.params, thread).await {
             Ok(v) => ok(id, tool_result(v)),
             Err(msg) => ok(id, tool_error(&msg)),
         },
@@ -166,17 +226,17 @@ fn tool_text(value: &Value) -> Value {
     })
 }
 
-/// A tool reply; a `_preview_png` (base64) in the value becomes an image
-/// content block the model can look at (see assets::render_page).
+/// A tool reply; a `_preview` (`{data: base64, mime}`) in the value becomes
+/// an image content block the model can look at (see assets::render_page,
+/// assets::view).
 fn tool_result(mut value: Value) -> Value {
-    let image = value
-        .as_object_mut()
-        .and_then(|o| o.remove("_preview_png"))
-        .and_then(|p| p.as_str().map(String::from));
+    let image = value.as_object_mut().and_then(|o| o.remove("_preview"));
     let mut r = tool_text(&value);
-    if let Some(data) = image {
+    if let Some(p) = image
+        && let (Some(data), Some(mime)) = (p["data"].as_str(), p["mime"].as_str())
+    {
         r["content"].as_array_mut().unwrap().push(json!({
-            "type": "image", "data": data, "mimeType": "image/png"
+            "type": "image", "data": data, "mimeType": mime
         }));
     }
     r
@@ -204,7 +264,28 @@ fn tool_catalog() -> Vec<Value> {
         json!({ "type": "string", "description": "Schema name (the CSS class it styles)." });
     let note = json!({ "type": "string", "description": "One sentence for the author: what changed and why. Shown next to the diff in review mode." });
     let obj = |props: Value, required: &[&str]| json!({ "type": "object", "properties": props, "required": required });
+    let here = json!({ "type": "string", "description": "Deck name. Omit it to mean the deck the author is working in (the one last used by voice or in an editor)." });
     vec![
+        json!({
+            "name": "where_am_i",
+            "description": "Where the author is right now: the deck they are working in, the slide their cursor is on (position, heading, source), how many slides there are, whether an editor or live view is open to see changes, and how many proposals are waiting. Call this first whenever the author says \"this slide\", \"here\" or names no deck.",
+            "inputSchema": obj(json!({ "deck": here }), &[])
+        }),
+        json!({
+            "name": "goto_slide",
+            "description": "Take the author to a slide: every open editor moves its cursor there and every live view turns to it, at once. Give one of `slide` (1-based position), `to` (first | last | next | previous), or `about` (words from its heading or content; the slide that stands out is chosen). Use it whenever the author asks to go somewhere (\"take me to slide 7\", \"go to the beginning\", \"the slide about closures\"), and before changing a slide so they watch it happen. Returns where they landed, with that slide's source.",
+            "inputSchema": obj(json!({ "deck": here, "slide": { "type": "integer", "description": "1-based slide position." }, "to": { "type": "string", "enum": ["first", "last", "next", "previous"] }, "about": { "type": "string", "description": "What the slide is about, e.g. \"closures\"." } }), &[])
+        }),
+        json!({
+            "name": "dictate",
+            "description": "Write the author's own dictated words onto a slide. Applied at once — never a proposal, even in review mode — and taken back with say(\"undo\"). `source` is the slide's complete markdown, without `---` separators: by default it replaces the slide the author is on (or `slide`); with `new_slide: true` it is inserted as a new slide after that one (`vertical: true` for a sub-slide) and the author is taken to it. Use it only for content the author spoke or told you to put in as-is; your own suggestions go through replace_slide / insert_slide, which the author reviews. Returns the render diagnostics.",
+            "inputSchema": obj(json!({ "deck": here, "slide": slide, "source": { "type": "string" }, "new_slide": { "type": "boolean" }, "vertical": { "type": "boolean" } }), &["source"])
+        }),
+        json!({
+            "name": "say",
+            "description": "Put one sentence through the editor's voice pipeline, exactly as if the author had said it into the editor's microphone. It understands navigation (\"go to slide 7\", \"next\", \"back\", \"go to the beginning\", \"the slide about closures\"), structure on the current slide (\"new slide called …\", \"title …\", \"bullet …\", \"sub bullet …\", \"speaker note …\", \"delete this slide\"), \"undo\" (takes back the last voice edit), \"accept\" / \"reject\" (every pending proposal — only when the author says so), and \"take over and …\" (hands the request to the in-app agent). Any other sentence is dictation: a fast model works it into the current slide. Returns what was done and where the author now is.",
+            "inputSchema": obj(json!({ "deck": here, "text": { "type": "string", "description": "The sentence, as spoken." } }), &["text"])
+        }),
         json!({
             "name": "list_decks",
             "description": "Every deck with its title, theme, slide count and diagnostic count. Call this first to orient.",
@@ -272,7 +353,7 @@ fn tool_catalog() -> Vec<Value> {
         }),
         json!({
             "name": "fetch_asset",
-            "description": "Download a public http(s) URL into the deck. Images (png, jpg, gif, webp, svg) land in the deck folder and the reply gives the markdown to put on a slide. PDFs land in the deck's sources (not served, not exported) for pdf_text / render_pdf_page. `name` is the file name to save as (extension added); default: the URL's last path segment.",
+            "description": "Download a public http(s) URL into the deck. Images (png, jpg, gif, webp, svg; HEIC becomes JPEG) land in the deck folder and the reply gives the markdown to put on a slide. PDFs land in the deck's sources (not served, not exported) for pdf_text / render_pdf_page. `name` is the file name to save as (extension added); default: the URL's last path segment.",
             "inputSchema": obj(json!({ "deck": deck, "url": { "type": "string" }, "name": { "type": "string" } }), &["deck", "url"])
         }),
         json!({
@@ -287,8 +368,23 @@ fn tool_catalog() -> Vec<Value> {
         }),
         json!({
             "name": "list_assets",
-            "description": "Images in the deck folder (with the markdown to use them) and PDFs in its sources.",
+            "description": "The deck's assets: images in the deck folder (with pixel size and the markdown to put one on a slide) and PDFs in its sources. The author adds images by dropping them onto the editor or attaching them to a question; look at one with view_asset.",
             "inputSchema": obj(json!({ "deck": deck }), &["deck"])
+        }),
+        json!({
+            "name": "view_asset",
+            "description": "Look at an image of the deck: the reply carries it as an image (downscaled; an SVG comes back as its source). Use it to see what the author attached or dropped in before describing it, captioning it, or choosing where it goes.",
+            "inputSchema": obj(json!({ "deck": deck, "file": { "type": "string", "description": "As list_assets reports it, e.g. photo.jpg or figures/fig1.png." } }), &["deck", "file"])
+        }),
+        json!({
+            "name": "upload_asset",
+            "description": "Add an image (png, jpg, gif, webp, svg; HEIC is converted to JPEG) or a PDF to the deck from its bytes: `data` is base64, or — for an SVG you wrote yourself, e.g. a diagram — `text` is the markup. Images land in the deck folder and the reply gives the markdown for a slide; PDFs go to the deck's sources. For something on the web use fetch_asset instead.",
+            "inputSchema": obj(json!({ "deck": deck, "name": { "type": "string", "description": "File name to save as, e.g. diagram.svg or figures/arch.png (the real extension is added if it does not match)." }, "data": { "type": "string", "description": "The file, base64-encoded." }, "text": { "type": "string", "description": "The file as text (SVG)." } }), &["deck", "name"])
+        }),
+        json!({
+            "name": "delete_asset",
+            "description": "Remove an image from the deck folder or a PDF from its sources. Applies at once (it is a file, not a slide — review mode does not cover it); slides that still refer to the image will show a broken link.",
+            "inputSchema": obj(json!({ "deck": deck, "file": { "type": "string", "description": "As list_assets reports it." } }), &["deck", "file"])
         }),
         json!({
             "name": "list_themes",
@@ -477,6 +573,22 @@ struct PdfTextArg {
 }
 
 #[derive(Deserialize)]
+struct FileArg {
+    deck: String,
+    file: String,
+}
+
+#[derive(Deserialize)]
+struct UploadArg {
+    deck: String,
+    name: String,
+    #[serde(default)]
+    data: Option<String>,
+    #[serde(default)]
+    text: Option<String>,
+}
+
+#[derive(Deserialize)]
 struct RenderArg {
     deck: String,
     file: String,
@@ -524,6 +636,21 @@ async fn tools_call(app: &Shared, params: Value, thread: Option<(String, u32)>) 
         && d != scope
     {
         return Err(format!("this run works on deck {scope:?} only; it cannot touch {d:?}"));
+    }
+    // The voice tools: the deck defaults to the one the author is in.
+    if matches!(name, "where_am_i" | "goto_slide" | "dictate" | "say") {
+        if thread.is_some() && name != "where_am_i" {
+            // An in-app agent run proposes; it does not steer the author or write past review.
+            return Err(format!("{name} is the author's own control, not available to an agent run"));
+        }
+        let deck = args
+            .get("deck")
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+            .or_else(|| thread.as_ref().map(|(d, _)| d.clone()))
+            .or_else(|| crate::voice::active_deck(app))
+            .ok_or("there are no decks")?;
+        return voice_tool(app, name, &deck, &args).await;
     }
     match name {
         "list_decks" => {
@@ -744,6 +871,40 @@ async fn tools_call(app: &Shared, params: Value, thread: Option<(String, u32)>) 
             let dir = app.root.join("decks").join(&a.deck);
             crate::assets::list(&dir, &a.deck).map_err(|e| format!("{e:#}"))
         }
+        "view_asset" => {
+            let a: FileArg = parse(&args)?;
+            doc(app, &a.deck)?;
+            let dir = app.root.join("decks").join(&a.deck);
+            crate::assets::view(&dir, &a.deck, &a.file)
+                .await
+                .map_err(|e| format!("{e:#}"))
+        }
+        "upload_asset" => {
+            let a: UploadArg = parse(&args)?;
+            doc(app, &a.deck)?;
+            let bytes = match (a.data, a.text) {
+                (Some(d), _) => {
+                    use base64::Engine;
+                    base64::engine::general_purpose::STANDARD
+                        .decode(d.trim().as_bytes())
+                        .map_err(|e| format!("bad base64 in 'data': {e}"))?
+                }
+                (None, Some(t)) => t.into_bytes(),
+                (None, None) => return Err("pass 'data' (base64) or 'text' (SVG markup)".into()),
+            };
+            let dir = app.root.join("decks").join(&a.deck);
+            crate::assets::save(&dir, &a.deck, &a.name, &bytes)
+                .await
+                .map_err(|e| format!("{e:#}"))
+        }
+        "delete_asset" => {
+            let a: FileArg = parse(&args)?;
+            doc(app, &a.deck)?;
+            let dir = app.root.join("decks").join(&a.deck);
+            crate::assets::delete(&dir, &a.file)
+                .await
+                .map_err(|e| format!("{e:#}"))
+        }
         "list_themes" => {
             let themes = theme::list(&app.root).map_err(|e| format!("{e:#}"))?;
             Ok(json!(
@@ -792,6 +953,78 @@ async fn tools_call(app: &Shared, params: Value, thread: Option<(String, u32)>) 
                 .and_then(|()| fs::write(&md, a.example))
                 .map_err(|e| e.to_string())?;
             Ok(json!({ "theme": a.theme, "schema": a.schema, "written": true }))
+        }
+        other => Err(format!("unknown tool: {other}")),
+    }
+}
+
+/// The tools for a client the author is talking to (`voice.rs`).
+async fn voice_tool(app: &Shared, name: &str, deck: &str, args: &Value) -> Result<Value, String> {
+    use crate::voice;
+    let d = doc(app, deck)?;
+    match name {
+        "where_am_i" => {
+            let p = d.place();
+            let text = d.text();
+            let state = d.state_view();
+            let mut v = json!(p);
+            v["deck"] = json!(deck);
+            v["title"] = json!(d.deck().title);
+            v["source"] = json!(crate::review::sources(&text).get(p.slide - 1).copied().unwrap_or(""));
+            v["open"] = json!(d.watched());
+            v["review_mode"] = json!(d.review());
+            v["pending_proposals"] = state["pending"].clone();
+            if !d.watched() {
+                v["note"] = json!(format!("no editor or live view has this deck open: nobody will see navigation. The editor is at /edit/{deck}, the phone page at /voice/{deck}."));
+            }
+            Ok(v)
+        }
+        "goto_slide" => {
+            let here = d.place();
+            let n = if let Some(n) = args.get("slide").and_then(|v| v.as_u64()) {
+                n as usize
+            } else if let Some(to) = args.get("to").and_then(|v| v.as_str()) {
+                match to {
+                    "first" => 1,
+                    "last" => here.of,
+                    "next" => (here.slide + 1).min(here.of),
+                    "previous" => here.slide.saturating_sub(1).max(1),
+                    other => return Err(format!("`to` is first, last, next or previous — not {other:?}")),
+                }
+            } else if let Some(q) = args.get("about").and_then(|v| v.as_str()) {
+                voice::find_slide(&d.text(), q, here.slide).ok_or_else(|| {
+                    format!("no slide stands out for {q:?} — read list_slides and pass `slide`")
+                })?
+            } else {
+                return Err("pass one of `slide`, `to` or `about`".into());
+            };
+            if n == 0 || n > here.of {
+                return Err(format!("no slide {n}: the deck has {} slide(s)", here.of));
+            }
+            voice::touch(app, deck);
+            let p = d.set_focus(n, true, 0);
+            d.voice_event(json!({ "kind": "did", "ok": true, "action": "goto", "text": p.label(), "slide": p.slide, "of": p.of, "heading": p.heading }));
+            let text = d.text();
+            let mut v = json!(p);
+            v["deck"] = json!(deck);
+            v["source"] = json!(crate::review::sources(&text).get(p.slide - 1).copied().unwrap_or(""));
+            v["open"] = json!(d.watched());
+            Ok(v)
+        }
+        "dictate" => {
+            let source = args.get("source").and_then(|v| v.as_str()).ok_or("missing 'source'")?;
+            let slide = args.get("slide").and_then(|v| v.as_u64()).map(|n| n as usize);
+            let flag = |k: &str| args.get(k).and_then(|v| v.as_bool()).unwrap_or(false);
+            voice::touch(app, deck);
+            let mut v = voice::write_slide(&d, slide, source, flag("new_slide"), flag("vertical"))?;
+            v["deck"] = json!(deck);
+            Ok(v)
+        }
+        "say" => {
+            let text = args.get("text").and_then(|v| v.as_str()).ok_or("missing 'text'")?;
+            let mut v = voice::say(app.clone(), d, deck.to_string(), text.to_string(), false).await;
+            v["deck"] = json!(deck);
+            Ok(v)
         }
         other => Err(format!("unknown tool: {other}")),
     }

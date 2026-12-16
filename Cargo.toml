@@ -1,6 +1,6 @@
 [package]
 name = "slides"
-version = "1.2.0"
+version = "1.4.0"
 edition = "2024"
 
 [dependencies]
@@ -8,6 +8,7 @@ anyhow = "1.0.104"
 axum = { version = "0.8.9", features = ["ws"] }
 base64 = "0.23.1"
 futures-util = "0.3.34"
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 katex = "0.4.6"
 pulldown-cmark = "0.13.4"
 rand = "0.10.2"

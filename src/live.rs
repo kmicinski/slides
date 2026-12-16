@@ -19,6 +19,11 @@
 //!   {"type":"state","state"}                        review state (proposal ops, agent transcript) —
 //!                                                   on `sync` and whenever it changes (`review.rs`)
 //!   {"type":"agent","event"}                        a live event from the in-app agent (`agent.rs`)
+//!   {"type":"focus","slide","of","h","v","line","heading","explicit"}
+//!                                                   the deck's pointer moved (`voice.rs`): with `explicit`
+//!                                                   someone asked to go there and every page follows;
+//!                                                   without, an editor's cursor moved (other editors ignore it)
+//!   {"type":"voice","event"}                        what a spoken sentence led to (`voice.rs`)
 //! client → server
 //!   {"type":"sync"}                                 become an editor: get the text, forwarded edits,
 //!                                                   and body-less patches (the editor only needs lines)
@@ -30,6 +35,8 @@
 //!                                                   (current text + pending proposal) or the real one;
 //!                                                   with `op`, the deck with just that pending op applied
 //!                                                   (how a conflicted op is shown — review.rs)
+//!   {"type":"at","slide"}                           the editor's cursor is on this slide: the pointer
+//!   {"type":"say","text","interim"?,"settled"?,"utt"?}                a spoken (or typed) sentence for `voice::say`
 //! ```
 //!
 //! Patches are positional: a connection remembers the deck it last sent and a
@@ -83,6 +90,14 @@ pub enum Update {
         view: Arc<Value>,
     },
     Agent(Arc<Value>),
+    /// The pointer moved (`voice.rs`); `origin` is the connection that reported it.
+    Focus {
+        place: crate::voice::Place,
+        explicit: bool,
+        origin: u64,
+    },
+    /// What a spoken sentence led to.
+    Voice(Arc<Value>),
 }
 
 /// Handle to a deck's live state; clones share it.
@@ -103,6 +118,9 @@ pub(crate) struct Inner {
     pub(crate) proposed: Option<Arc<Deck>>,
     /// Bumped on every review-state change; `await_review` waits on it.
     pub(crate) rev: watch::Sender<u64>,
+    /// The pointer: the slide (1-based) the author is on (`voice.rs`).
+    pub(crate) focus: usize,
+    pub(crate) voice: crate::voice::State,
 }
 
 impl Doc {
@@ -123,6 +141,8 @@ impl Doc {
             state: review::load(&dir),
             proposed: None,
             rev: watch::channel(0).0,
+            focus: 1,
+            voice: Default::default(),
         };
         if let Err(e) = inner.write_player() {
             eprintln!("deck {name}: {e:#}");
@@ -305,6 +325,18 @@ enum ClientMsg {
         #[serde(default)]
         op: Option<u32>,
     },
+    At {
+        slide: usize,
+    },
+    Say {
+        text: String,
+        #[serde(default)]
+        interim: bool,
+        #[serde(default)]
+        settled: bool,
+        #[serde(default)]
+        utt: Option<u64>,
+    },
 }
 
 #[derive(Serialize)]
@@ -327,6 +359,14 @@ enum ServerMsg<'a> {
         state: &'a Value,
     },
     Agent {
+        event: &'a Value,
+    },
+    Focus {
+        #[serde(flatten)]
+        place: &'a crate::voice::Place,
+        explicit: bool,
+    },
+    Voice {
         event: &'a Value,
     },
 }
@@ -372,11 +412,12 @@ fn message(msg: &ServerMsg) -> Message {
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
-pub async fn session(socket: WebSocket, doc: Doc) {
-    let _ = run(socket, doc).await;
+pub async fn session(socket: WebSocket, app: crate::Shared, doc: Doc) {
+    let _ = run(socket, app, doc).await;
 }
 
-async fn run(socket: WebSocket, doc: Doc) -> Result<(), axum::Error> {
+async fn run(socket: WebSocket, app: crate::Shared, doc: Doc) -> Result<(), axum::Error> {
+    let name = doc.lock().name.clone();
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     let mut rx = doc.subscribe();
     let (mut sink, mut stream) = socket.split();
@@ -395,6 +436,10 @@ async fn run(socket: WebSocket, doc: Doc) -> Result<(), axum::Error> {
     let deck = doc.deck();
     sink.send(message(&patch(&prev, &deck, true))).await?;
     prev = deck;
+    // Where the pointer is, for pages that follow it (editors have their own cursor).
+    sink.send(message(&ServerMsg::Focus { place: &doc.place(), explicit: false })).await?;
+    // …and what the microphone is for.
+    sink.send(message(&ServerMsg::Voice { event: &Arc::new(doc.voice_hello()) })).await?;
     loop {
         tokio::select! {
             msg = stream.next() => {
@@ -402,6 +447,20 @@ async fn run(socket: WebSocket, doc: Doc) -> Result<(), axum::Error> {
                     if matches!(msg, Some(Ok(_))) { continue } else { break }
                 };
                 match serde_json::from_str(&text) {
+                    Ok(ClientMsg::At { slide }) => {
+                        crate::voice::touch(&app, &name);
+                        doc.set_focus(slide, false, id);
+                    }
+                    Ok(ClientMsg::Say { text, interim, settled, utt }) => {
+                        let how = crate::voice::How { interim, settled, utt, modal: true };
+                        if interim {
+                            // Here, in the order they arrive: an interim transcript only ever moves the pointer.
+                            crate::voice::early(&app, &doc, &name, &text, how);
+                        } else {
+                            // Off the socket's loop: dictation waits on a model.
+                            tokio::spawn(crate::voice::hear(app.clone(), doc.clone(), name.clone(), text, how));
+                        }
+                    }
                     Ok(ClientMsg::Sync) => {
                         editor = true;
                         sink.send(message(&ServerMsg::Text { text: &doc.text() })).await?;
@@ -455,6 +514,12 @@ async fn run(socket: WebSocket, doc: Doc) -> Result<(), axum::Error> {
                             sink.send(message(&ServerMsg::Agent { event })).await?;
                         }
                     }
+                    Update::Focus { place, explicit, origin } => {
+                        if *explicit || *origin != id {
+                            sink.send(message(&ServerMsg::Focus { place, explicit: *explicit })).await?;
+                        }
+                    }
+                    Update::Voice(event) => sink.send(message(&ServerMsg::Voice { event })).await?,
                 },
                 Err(broadcast::error::RecvError::Lagged(_)) => {
                     // Missed updates: resend the current state wholesale.

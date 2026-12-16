@@ -54,13 +54,14 @@ pub fn may(app: &Shared, w: &Who, deck: &str) -> bool {
     w.admin || crate::members::list(&app.root, deck).iter().any(|m| *m == w.user)
 }
 
-/// The deck an editing path is about: `/edit/{d}`, `/api/decks/{d}…`,
+/// The deck an editing path is about: `/edit/{d}`, `/voice/{d}`, `/api/decks/{d}…`,
 /// `/deck/{d}/{live,ws,thumb}` — or the last without its nest prefix, as the
 /// nested router sees it.
 pub fn deck_in_path(path: &str) -> Option<&str> {
     let p = path.trim_start_matches('/');
     if let Some(rest) = p
         .strip_prefix("edit/")
+        .or_else(|| p.strip_prefix("voice/"))
         .or_else(|| p.strip_prefix("api/decks/"))
         .or_else(|| p.strip_prefix("deck/"))
     {
